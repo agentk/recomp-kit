@@ -34,6 +34,7 @@
 
 #include <atomic>
 #include <map>
+#include <memory>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -106,6 +107,28 @@ enum HKind {
     H_STD
 };
 
+// Pagefile mappings share a guest allocation across local views. An old
+// mapping must never free memory in a subsequently initialized guest arena.
+struct PagefileMapping {
+    uint32_t base = 0;
+    uint64_t generation = mem_generation();
+
+    ~PagefileMapping() {
+        if (base && g_mem && generation == mem_generation())
+            heap_free(base);
+    }
+};
+
+struct PagefileView {
+    std::shared_ptr<PagefileMapping> mapping;
+    uint32_t references = 0;
+};
+
+std::map<uint32_t, PagefileView> &pagefile_views() {
+    static std::map<uint32_t, PagefileView> views;
+    return views;
+}
+
 struct HObj {
     HKind kind = H_NONE;
     std::string object_name; // Named events, mutexes and mappings share a kernel object.
@@ -153,7 +176,7 @@ struct HObj {
     bool thread_ran = false;
     // H_MAPPING
     uint32_t map_size = 0;
-    uint32_t map_view = 0;
+    std::shared_ptr<PagefileMapping> pagefile_mapping;
 };
 
 std::map<uint32_t, HObj> &handles() {
@@ -575,6 +598,7 @@ void win32_init_layout(const std::string &game_dir, const std::string &exe_dir) 
     g_env_overrides.clear();
     for (uint32_t i = 0; i < TLS_SLOTS; ++i)
         g_tls_used[i] = false;
+    pagefile_views().clear();
     handles().clear();
     modules().clear();
     vm_regions().clear();
@@ -1407,6 +1431,47 @@ void k_MapViewOfFile(X86 *c) {
         set_eax(c, 0);
         return;
     }
+    if (m->pagefile_mapping) {
+        if (arg(c, 2) || off_low >= m->map_size || bytes > m->map_size - off_low) {
+            set_last_error(87); // ERROR_INVALID_PARAMETER
+            set_eax(c, 0);
+            return;
+        }
+        if (off_low % 65536) {
+            set_last_error(1132); // ERROR_MAPPED_ALIGNMENT
+            set_eax(c, 0);
+            return;
+        }
+        auto &mapping = m->pagefile_mapping;
+        if (!mapping->base)
+            mapping->base = heap_alloc(m->map_size, true, 65536);
+        if (!mapping->base) {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
+            set_eax(c, 0);
+            return;
+        }
+        uint32_t addr = mapping->base + off_low;
+        if (arg(c, 1) == 1) { // FILE_MAP_COPY
+            const uint32_t size = bytes ? bytes : m->map_size - off_low;
+            const uint32_t copy = heap_alloc(size, false, 65536);
+            if (!copy) {
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
+                set_eax(c, 0);
+                return;
+            }
+            memcpy(g_mem + copy, g_mem + addr, size);
+            set_eax(c, copy);
+            return;
+        }
+        // Repeated maps at one offset use the same guest address and retain
+        // the allocation until each logical view is unmapped.
+        auto &view = pagefile_views()[addr];
+        view.mapping = mapping;
+        ++view.references;
+        LOGV("MapViewOfFile(pagefile, offset %u) -> %08x", off_low, addr);
+        set_eax(c, addr);
+        return;
+    }
     uint32_t n = bytes ? bytes : (m->map_size - off_low);
     uint32_t addr = heap_alloc(n, true, 4096);
     if (!addr) {
@@ -1418,15 +1483,21 @@ void k_MapViewOfFile(X86 *c) {
     int64_t got = os_fd_read(m->fd, g_mem + addr, n);
     if (got < 0)
         got = 0;
-    m->map_view = addr;
     LOGV("MapViewOfFile(%s, %u bytes) -> %08x", m->path.c_str(), n, addr);
     set_eax(c, addr);
 }
 
 void k_UnmapViewOfFile(X86 *c) {
-    // Views are copies: nothing is written back. Log if the guest expected a
-    // shared, writable mapping.
-    heap_free(arg(c, 0));
+    const uint32_t addr = arg(c, 0);
+    auto &views = pagefile_views();
+    auto found = views.find(addr);
+    if (found != views.end()) {
+        if (!--found->second.references)
+            views.erase(found);
+    } else {
+        // File-backed and private copy views use their own heap allocation.
+        heap_free(addr);
+    }
     set_eax(c, 1);
 }
 
@@ -5491,8 +5562,23 @@ void create_mutex_named(X86 *c, const std::string &name) {
 void create_mapping_named(X86 *c, const std::string &name) {
     if (reuse_named_object(c, name, H_MAPPING))
         return;
-    HObj *f = handle_get(arg(c, 0), H_FILE);
     uint32_t size = arg(c, 4);
+    if (arg(c, 0) == INVALID_HANDLE_VALUE_) {
+        if (!size || arg(c, 3)) {
+            set_last_error(87); // ERROR_INVALID_PARAMETER
+            set_eax(c, 0);
+            return;
+        }
+        const uint32_t h = handle_new(H_MAPPING);
+        auto &mapping = handles()[h];
+        mapping.map_size = size;
+        mapping.object_name = name;
+        mapping.pagefile_mapping = std::make_shared<PagefileMapping>();
+        set_last_error(ERROR_SUCCESS_);
+        set_eax(c, h);
+        return;
+    }
+    HObj *f = handle_get(arg(c, 0), H_FILE);
     if (!f) {
         set_last_error(ERROR_INVALID_HANDLE_);
         set_eax(c, 0);

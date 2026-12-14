@@ -5288,6 +5288,31 @@ static void test_kernel32_wide() {
     if (h && h != 0xffffffffu)
         call_import(&c, "KERNEL32.dll", "CloseHandle", {h});
 
+    section("pagefile mapping views");
+    gm_put_wstr(s + 256, "pagefile-mapping", 64);
+    gm_put_str(s, "pagefile-mapping", 64);
+    mapping = call_import(&c, "KERNEL32.dll", "CreateFileMappingW",
+                          {0xffffffffu, 0, 4, 0, 0x20000, s + 256});
+    check(mapping != 0, "CreateFileMappingW accepts a pagefile mapping");
+    uint32_t alias =
+        call_import(&c, "KERNEL32.dll", "CreateFileMappingA", {0xffffffffu, 0, 4, 0, 0x1000, s});
+    check(alias && get_last_error() == 183, "ANSI and wide calls share the named mapping");
+    uint32_t whole = call_import(&c, "KERNEL32.dll", "MapViewOfFile", {mapping, 2, 0, 0, 0});
+    uint32_t tail = call_import(&c, "KERNEL32.dll", "MapViewOfFile", {alias, 2, 0, 0x10000, 4});
+    check(whole && tail && rd32(tail) == 0, "new pagefile views read as zero");
+    check(!call_import(&c, "KERNEL32.dll", "MapViewOfFile", {alias, 2, 0, 0x10000, 0x10001}),
+          "pagefile views reject lengths beyond the mapping");
+    if (whole && tail) {
+        call_import(&c, "KERNEL32.dll", "CloseHandle", {mapping});
+        call_import(&c, "KERNEL32.dll", "CloseHandle", {alias});
+        wr32(tail, 0x12345678);
+        check(rd32(whole + 0x10000) == 0x12345678,
+              "overlapping pagefile views share writes after both handles close");
+        call_import(&c, "KERNEL32.dll", "UnmapViewOfFile", {whole});
+        check(rd32(tail) == 0x12345678, "unmapping one view preserves the other");
+        call_import(&c, "KERNEL32.dll", "UnmapViewOfFile", {tail});
+    }
+
     section("kernel32 wide text and time");
     gm_put_wstr(s, "caf\xc3\xa9", 64);
     gm_put_wstr(s + 128, " \xf0\x9f\x98\x80", 64);

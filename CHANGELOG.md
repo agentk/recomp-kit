@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Win32 file mapping accepts pagefile-backed mappings with zero-initialized
+  storage and coherent views within the guest process.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh
