@@ -157,6 +157,10 @@ enum ComIface : uint16_t {
     IF_D3DSURFACE8,
     IF_D3DVERTEXBUFFER8,
     IF_D3DINDEXBUFFER8,
+    // Windows Management Instrumentation (wmi.cpp)
+    IF_WBEM_LOCATOR,    // IWbemLocator
+    IF_WBEM_SERVICES,   // IWbemServices
+    IF_WBEM_ENUMERATOR, // IEnumWbemClassObject
     IF_COUNT
 };
 
@@ -226,6 +230,7 @@ enum ComKind : uint16_t {
     K_D3D9QUERY,      // an occlusion or event query
     K_D3D9VS,
     K_D3D9PS,
+    K_WBEM, // WMI's locator, its services and an enumerator, one view each
 };
 
 // A DirectInput joystick axis's DIPROP_RANGE, DIPROP_DEADZONE and
@@ -517,6 +522,8 @@ void com_register_class(const uint8_t clsid[16], const char *name, ComIface prim
                         ComObj *(*create)());
 // Registers ole32.dll!CoCreateInstance. Idempotent.
 void com_register_ole32();
+// Registers WMI's COM class, interfaces and CoSetProxyBlanket (wmi.cpp).
+void wmi_register();
 // True when `iface` may be a view of `kind` (com_bind was called for the pair).
 bool com_iface_binds(ComIface iface, ComKind kind);
 

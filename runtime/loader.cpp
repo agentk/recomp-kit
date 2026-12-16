@@ -379,30 +379,37 @@ bool bind_aux_modules() {
 bool load_aux_module(const AuxSpec &spec) {
     LoaderModule m;
     m.name = spec.name;
-    m.path = dirname_of(g_exe_path) + "/" + spec.name;
+    const std::string root = std::string(RECOMP_DEVELOPER_GAME_DIR) + "/";
+    const std::string configured = spec.path;
+    // Beside the executable first, where a staged build keeps the module. A
+    // developer layout can hold a different file of that name there: a game
+    // ships fmodex.dll packed and the configured file is its unpacked form.
+    // So each candidate in turn is read and hashed, and the first that is the
+    // file game.toml names is used; a readable one that is not never wins.
+    std::vector<std::string> candidates{dirname_of(g_exe_path) + "/" + spec.name};
+    if (configured.compare(0, root.size(), root) == 0)
+        candidates.push_back(win32_game_dir() + "/" + configured.substr(root.size()));
+    // Modules kept outside the install still have a developer fallback.
+    candidates.push_back(configured);
     std::vector<uint8_t> file;
-    if (!read_file(m.path.c_str(), file)) {
-        const std::string root = std::string(RECOMP_DEVELOPER_GAME_DIR) + "/";
-        const std::string configured = spec.path;
-        bool found = false;
-        if (configured.compare(0, root.size(), root) == 0) {
-            m.path = win32_game_dir() + "/" + configured.substr(root.size());
-            found = read_file(m.path.c_str(), file);
-        }
-        if (!found) {
-            // Modules kept outside the install still have a developer fallback.
-            m.path = configured;
-            found = read_file(m.path.c_str(), file);
-        }
-        if (!found) {
-            g_error =
-                std::string("cannot read auxiliary module ") + spec.name + " beside " + g_exe_path;
-            return false;
+    std::string digest, first_readable;
+    for (const std::string &candidate : candidates) {
+        file.clear();
+        if (!read_file(candidate.c_str(), file))
+            continue;
+        if (first_readable.empty())
+            first_readable = candidate;
+        digest = sha256_hex(file);
+        if (digest == spec.sha256) {
+            m.path = candidate;
+            break;
         }
     }
-    std::string digest = sha256_hex(file);
     if (digest != spec.sha256) {
-        g_error = m.path + " has SHA-256 " + digest + ", expected " + spec.sha256;
+        g_error =
+            first_readable.empty()
+                ? std::string("cannot read auxiliary module ") + spec.name + " beside " + g_exe_path
+                : first_readable + " has SHA-256 " + digest + ", expected " + spec.sha256;
         return false;
     }
     if (file.size() < 0x40 || rd<uint16_t>(file, 0) != 0x5a4d) {

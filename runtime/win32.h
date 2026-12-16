@@ -119,6 +119,10 @@ std::string win32_host_path_op(const std::string &guest_path, int op);
 std::string win32_describe_cxx_throw(uint32_t code, uint32_t nargs, uint32_t args);
 // Return addresses inside the image along the EBP chain from `ebp`, at most `max`.
 std::vector<uint32_t> win32_return_chain(uint32_t ebp, size_t max);
+// Verbose: the words above the context's ESP with what each points at - strings,
+// objects with RTTI, return addresses. A CRT fail-fast carries the expression,
+// function and file it stopped for there, and nowhere else in a run log.
+void win32_log_fail_fast_stack(const X86 *c);
 // If `value` points at an object whose vtable carries MSVC RTTI, the class's
 // mangled name; otherwise an empty string.
 std::string win32_describe_pointer(uint32_t value);

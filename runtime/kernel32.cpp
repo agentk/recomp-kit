@@ -57,6 +57,9 @@ enum {
     ERROR_MORE_DATA_ = 234,
     ERROR_ALREADY_EXISTS_ = 183,
     ERROR_CALL_NOT_IMPLEMENTED_ = 120,
+    ERROR_INVALID_PARAMETER_ = 87,
+    ERROR_NO_MORE_ITEMS_ = 259,
+    ERROR_SHARING_VIOLATION_ = 32,
 };
 static const uint32_t INVALID_HANDLE_VALUE_ = 0xffffffffu;
 static const uint32_t FILE_ATTRIBUTE_READONLY_ = 0x001;
@@ -136,6 +139,9 @@ struct HObj {
     uint32_t references = 1;
     int fd = -1;      // H_FILE, H_MAPPING
     std::string path; // H_FILE, H_MAPPING, H_MODULE
+    // H_FILE opened by a Win32 name: that name, made absolute, for the
+    // native file API, which reports a file's path back to the guest.
+    std::string guest_path;
     // H_FILE opened for writing on an existing file: the open went through
     // the read tier, and the write tier is resolved by the first write. See
     // file_promote_for_write.
@@ -996,6 +1002,39 @@ void k_GetFileSize(X86 *c) {
     set_eax(c, (uint32_t)st.size);
 }
 
+// (hFile, lpFileInformation). A file reads with its times and size, a
+// directory with the directory attribute, no size and a single link: the
+// number of names in a folder differs from one machine to the next and changes
+// under a game, so it is nothing a guest gets to observe. The volume serial
+// and file index stay 0; the runtime has neither to give.
+void k_GetFileInformationByHandle(X86 *c) {
+    HObj *o = handle_any(arg(c, 0));
+    uint32_t info = arg(c, 1);
+    if (!o || o->kind != H_FILE || !gm_valid(info, 52)) {
+        set_last_error(ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    OsStat st{};
+    memset(g_mem + info, 0, 52);
+    if (o->fd < 0 || os_fd_stat(o->fd, &st) != 0) {
+        set_last_error(ERROR_ACCESS_DENIED_);
+        set_eax(c, 0);
+        return;
+    }
+    const bool dir = st.is_dir != 0;
+    wr32(info, attrs_for(st));
+    put_filetime(info + 4, st.ctime);
+    put_filetime(info + 12, st.atime);
+    put_filetime(info + 20, st.mtime);
+    if (!dir) {
+        wr32(info + 32, (uint32_t)(st.size >> 32));
+        wr32(info + 36, (uint32_t)st.size);
+    }
+    wr32(info + 40, 1); // nNumberOfLinks
+    set_eax(c, 1);
+}
+
 void k_CloseHandle(X86 *c) {
     if (!win32_close_handle(arg(c, 0))) {
         set_last_error(ERROR_INVALID_HANDLE_);
@@ -1110,8 +1149,7 @@ void k_GetCurrentDirectoryA(X86 *c) {
     set_eax(c, gm_put_str(buf, g_cur_dir.c_str(), len));
 }
 
-void k_SetCurrentDirectoryA(X86 *c) {
-    std::string want = gm_str(arg(c, 0));
+static void set_current_directory_named(X86 *c, const std::string &want) {
     std::string host = win32_host_path(want);
     OsStat st{};
     if (host.empty() || os_stat(host.c_str(), &st) != 0 || !st.is_dir) {
@@ -1123,6 +1161,12 @@ void k_SetCurrentDirectoryA(X86 *c) {
     while (g_cur_dir.size() > 3 && g_cur_dir.back() == '\\')
         g_cur_dir.pop_back();
     set_eax(c, 1);
+}
+void k_SetCurrentDirectoryA(X86 *c) {
+    set_current_directory_named(c, gm_str(arg(c, 0)));
+}
+void k_SetCurrentDirectoryW(X86 *c) {
+    set_current_directory_named(c, gm_wstr(arg(c, 0)));
 }
 
 // Both encodings expose the same guest path, never a host filesystem path.
@@ -2100,6 +2144,19 @@ void k_ReleaseSemaphore(X86 *c) {
 
 void k_CreateEventA(X86 *c) {
     create_event_named(c, gm_str(arg(c, 3)));
+}
+// OpenEventA(access, inherit, name): no event of another instance is open,
+// which is all a program that looks for one can find here.
+void k_OpenEventA(X86 *c) {
+    set_last_error(ERROR_FILE_NOT_FOUND_);
+    set_eax(c, 0);
+}
+// DeviceIoControl(device, code, in, inSize, out, outSize, returned, overlapped):
+// no device answers a control code; nothing was transferred.
+void k_DeviceIoControl(X86 *c) {
+    if (arg(c, 6) && gm_valid(arg(c, 6), 4))
+        wr32(arg(c, 6), 0);
+    set_eax(c, 0);
 }
 void k_ResetEvent(X86 *c) {
     HObj *o = handle_get(arg(c, 0), H_EVENT);
@@ -4388,6 +4445,17 @@ void k_GetProcessTimes(X86 *c) {
         wr64(user, ft - 0x8000000ULL);
     set_eax(c, 1);
 }
+// SetThreadExecutionState(flags): nothing here sleeps, so the request is only
+// remembered. A game that asks to keep the display on saves the result and
+// hands it back once a movie ends, so the result is the previous state.
+static uint32_t g_execution_state = 0x80000000u; // ES_CONTINUOUS
+void k_SetThreadExecutionState(X86 *c) {
+    const uint32_t flags = arg(c, 0);
+    const uint32_t prev = g_execution_state;
+    if (flags & 0x80000000u)
+        g_execution_state = flags;
+    set_eax(c, flags ? prev : 0);
+}
 void k_GetCurrentThreadId(X86 *c) {
     set_eax(c, cur_thread_id());
 }
@@ -4414,6 +4482,10 @@ void k_ExitProcess(X86 *c) {
 
 void k_TerminateProcess(X86 *c) {
     LOGW("TerminateProcess(%u)", arg(c, 1));
+    // A CRT fail-fast ends here (__invoke_watson), and the imports on the way
+    // do not say which validation fired or with what argument.
+    if (arg(c, 1) == 0xc0000417u)
+        win32_log_fail_fast_stack(c);
     if (request_process_exit(arg(c, 1)))
         return; // never returns
     publish_process_exit(arg(c, 1));
@@ -4484,6 +4556,139 @@ static bool printable_guest_string(uint32_t a, std::string *out) {
             return false;
     *out = s;
     return true;
+}
+
+// Whether the bytes right before `v` are a CALL whose next instruction is `v`:
+// E8 rel32 (5 bytes), FF /2 with a register or [reg] (2 bytes), FF /2
+// [reg+disp8] (3), FF /2 [reg+disp32] (6), FF 15 [disp32] (6). `lo` is the
+// lowest address whose bytes may be read.
+static bool follows_guest_call(uint32_t v, uint32_t lo) {
+    if (v < lo + 2)
+        return false;
+    if (v >= lo + 5 && rd8(v - 5) == 0xe8)
+        return true;
+    if (rd8(v - 2) == 0xff && (rd8(v - 1) & 0x38) == 0x10 && (rd8(v - 1) >> 6) != 1 &&
+        (rd8(v - 1) & 7) != 4 && (rd8(v - 1) >> 6) != 2)
+        return true;
+    if (v >= lo + 3 && rd8(v - 3) == 0xff && (rd8(v - 2) & 0xf8) == 0x50)
+        return true;
+    return v >= lo + 6 && rd8(v - 6) == 0xff && ((rd8(v - 5) & 0xf8) == 0x90 || rd8(v - 5) == 0x15);
+}
+
+// The same test over UTF-16LE. The CRT's parameter-validation literals are
+// wide strings, so a dump of the stack has to recognise them too.
+static bool printable_guest_wstring(uint32_t a, std::string *out) {
+    std::string s;
+    for (uint32_t i = 0; i < 400; i += 2) {
+        if (!a || !gm_valid(a + i, 2))
+            return false;
+        if (rd8(a + i + 1))
+            return false;
+        char ch = (char)rd8(a + i);
+        if (!ch)
+            break;
+        if (!(ch == '\t' || ch == '\n' || (ch >= 0x20 && ch < 0x7f)))
+            return false;
+        s += ch;
+    }
+    if (s.size() < 2)
+        return false;
+    *out = s;
+    return true;
+}
+
+void win32_log_fail_fast_stack(const X86 *c) {
+    if (log_level() < 2)
+        return;
+    const uint32_t esp = c->r[R_ESP], span = 0x400;
+    std::vector<uint32_t> chain = win32_return_chain(c->r[R_EBP], 16);
+    std::string frames;
+    for (uint32_t r : chain) {
+        char b[16];
+        snprintf(b, sizeof b, " %08x", r);
+        frames += b;
+    }
+    if (!frames.empty())
+        LOGV("  EBP chain returns to:%s", frames.c_str());
+    // ESI and EDI survive __invoke_watson and the validation functions above
+    // it, so they still hold what the faulting routine had in them; the other
+    // registers are the CRT's by now. What ESI and EDI point at is the object
+    // the stopped routine was working on.
+    static const char *const regs[8] = {"EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"};
+    std::string values;
+    for (int i = 0; i < 8; ++i) {
+        char b[24];
+        snprintf(b, sizeof b, " %s=%08x", regs[i], c->r[i]);
+        values += b;
+    }
+    LOGV("  registers:%s", values.c_str());
+    for (int i : {6, 7, 3}) {
+        uint32_t v = c->r[i];
+        if (v < 0x1000u || (v >= esp && v < esp + span) || !gm_valid(v, 32))
+            continue;
+        char line[160];
+        int n = snprintf(line, sizeof line, "  [%s] %08x:", regs[i], v);
+        for (int k = 0; k < 8 && n > 0; ++k)
+            n += snprintf(line + n, sizeof line - n, " %08x", rd32(v + 4 * k));
+        LOGV("%s", line);
+    }
+    // 0x400 covers __invoke_watson's own frame and the validation function's
+    // above it; the words are printed as they sit so the arguments of the
+    // frames between them can be read off too.
+    for (uint32_t at = esp; at + 16 <= esp + span && gm_valid(at, 16); at += 16) {
+        char line[96];
+        snprintf(line, sizeof line, "%08x: %08x %08x %08x %08x", at, rd32(at), rd32(at + 4),
+                 rd32(at + 8), rd32(at + 12));
+        std::string notes;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t v = rd32(at + 4 * i);
+            std::string what;
+            if (v >= esp && v < esp + span)
+                what = "stack";
+            else if (loader_in_image(v) && follows_guest_call(v, loader_image_base()))
+                what = "return";
+            else {
+                std::string s;
+                if (printable_guest_wstring(v, &s))
+                    what = "L\"" + s + "\"";
+                else if (printable_guest_string(v, &s))
+                    what = "\"" + s + "\"";
+                else
+                    what = win32_describe_pointer(v);
+            }
+            if (!what.empty()) {
+                char b[32];
+                snprintf(b, sizeof b, " +%x=", 4 * i);
+                notes += b + what;
+            }
+        }
+        LOGV("  %s%s", line, notes.c_str());
+    }
+    // Above the raw window only the return addresses are worth a line: the
+    // frames of a frame-pointer-less chain, oldest last, with each one's
+    // distance from ESP so the words between them can be asked for next.
+    // Stale addresses from calls already returned stay on a stack, so this is
+    // the candidates, not a proof.
+    uint32_t top =
+        c->fs_base && gm_valid(c->fs_base + 4, 4) ? rd32(c->fs_base + 4) : 0; // TEB StackBase
+    if (top <= esp + span || top > esp + 0x10000u)
+        top = esp + 0x10000u;
+    std::string line;
+    size_t shown = 0;
+    for (uint32_t at = esp + span; at + 4 <= top; at += 4) {
+        uint32_t v = rd32(at);
+        if (!loader_in_image(v) || !follows_guest_call(v, loader_image_base()))
+            continue;
+        char b[40];
+        snprintf(b, sizeof b, " %08x@+%x", v, at - esp);
+        line += b;
+        if (++shown % 6 == 0) {
+            LOGV("  stack returns:%s", line.c_str());
+            line.clear();
+        }
+    }
+    if (!line.empty())
+        LOGV("  stack returns:%s", line.c_str());
 }
 
 std::string win32_describe_cxx_throw(uint32_t code, uint32_t nargs, uint32_t args) {
@@ -4557,21 +4762,7 @@ std::vector<uint32_t> win32_stack_return_candidates(uint32_t esp, uint32_t bytes
         uint32_t v = rd32(at);
         if (v < lo + 2 || v >= hi)
             continue;
-        // The byte patterns of a CALL whose next instruction is v: E8 rel32 (5
-        // bytes), FF /2 with a register or [reg] (2 bytes), FF /2 [reg+disp8]
-        // (3), FF /2 [reg+disp32] (6), FF 15 [disp32] (6).
-        bool call = false;
-        if (v >= lo + 5 && rd8(v - 5) == 0xe8)
-            call = true;
-        else if (v >= lo + 2 && rd8(v - 2) == 0xff && (rd8(v - 1) & 0x38) == 0x10 &&
-                 (rd8(v - 1) >> 6) != 1 && (rd8(v - 1) & 7) != 4 && (rd8(v - 1) >> 6) != 2)
-            call = true;
-        else if (v >= lo + 3 && rd8(v - 3) == 0xff && (rd8(v - 2) & 0xf8) == 0x50)
-            call = true;
-        else if (v >= lo + 6 && rd8(v - 6) == 0xff &&
-                 ((rd8(v - 5) & 0xf8) == 0x90 || rd8(v - 5) == 0x15))
-            call = true;
-        if (call)
+        if (follows_guest_call(v, lo))
             out.push_back(v);
     }
     return out;
@@ -4646,6 +4837,726 @@ void k_RaiseException(X86 *c) {
 }
 void k_RtlUnwind(X86 *c) {
     recomp_seh_unwind(c, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3));
+}
+
+// -------------------------------------------------------------------------
+// Imports of the runtime and SDK DLLs a game loads as guest modules
+// -------------------------------------------------------------------------
+// IsProcessorFeaturePresent(Feature): what CPUID answers here, in kernel32's
+// spelling - CMOV and a time stamp counter - and nothing a compiler would
+// choose SIMD or 3D Now! code on. Fast fail stays off: INT 29H has no handler
+// here, and a runtime told it exists raises one where it means to die.
+void k_IsProcessorFeaturePresent(X86 *c) {
+    const uint32_t feature = arg(c, 0);
+    set_eax(c, feature == 2u || feature == 8u); // COMPARE_EXCHANGE_DOUBLE, RDTSC
+}
+
+// DisableThreadLibraryCalls(hModule): answered; thread attachments are the
+// loader's business here whatever it says.
+void k_DisableThreadLibraryCalls(X86 *c) {
+    set_eax(c, 1);
+}
+
+// IsBadStringPtr(lp, ucchMax): true when the string cannot be read to its
+// terminator or to the limit, whichever comes first.
+void k_IsBadStringPtr(X86 *c, int wide) {
+    const uint32_t p = arg(c, 0), limit = arg(c, 1), step = wide ? 2u : 1u;
+    for (uint32_t i = 0; i < limit; ++i) {
+        if (!gm_valid(p + i * step, step)) {
+            set_eax(c, 1);
+            return;
+        }
+        if (!(wide ? rd16(p + i * step) : rd8(p + i * step)))
+            break;
+    }
+    set_eax(c, 0);
+}
+void k_IsBadStringPtrA(X86 *c) {
+    k_IsBadStringPtr(c, 0);
+}
+void k_IsBadStringPtrW(X86 *c) {
+    k_IsBadStringPtr(c, 1);
+}
+
+// InitializeCriticalSectionEx(lpCriticalSection, dwSpinCount, Flags): the
+// spin count is advisory and the flags ask for no barrier this model has.
+void k_InitializeCriticalSectionEx(X86 *c) {
+    k_InitializeCriticalSectionAndSpinCount(c);
+}
+
+// GetFileSizeEx(hFile, lpFileSize): the size as one 64-bit value.
+void k_GetFileSizeEx(X86 *c) {
+    HObj *o = handle_get(arg(c, 0), H_FILE);
+    const uint32_t out = arg(c, 1);
+    OsStat st{};
+    if (o && out && os_fd_stat(o->fd, &st) == 0) {
+        wr32(out, (uint32_t)st.size);
+        wr32(out + 4, (uint32_t)(st.size >> 32));
+        set_eax(c, 1);
+        return;
+    }
+    set_last_error(o ? ERROR_INVALID_PARAMETER_ : ERROR_INVALID_HANDLE_);
+    set_eax(c, 0);
+}
+
+// The guest has no console: every console call fails and reports nothing
+// read or written. k_ConsoleIo is WriteConsole and ReadConsole, A and W
+// alike: (hConsole, buffer, count, count address, reserved).
+void k_GetConsoleMode(X86 *c) {
+    if (arg(c, 1))
+        wr32(arg(c, 1), 0);
+    set_last_error(ERROR_INVALID_HANDLE_);
+    set_eax(c, 0);
+}
+void k_ConsoleFails(X86 *c) {
+    set_last_error(ERROR_INVALID_HANDLE_);
+    set_eax(c, 0);
+}
+void k_ConsoleIo(X86 *c) {
+    if (arg(c, 3))
+        wr32(arg(c, 3), 0);
+    k_ConsoleFails(c);
+}
+void k_VerifyConsoleIoHandle(X86 *c) {
+    set_eax(c, 0);
+}
+
+// MoveFileExW(lpExisting, lpNew, dwFlags): a rename. An existing destination
+// gives way, which is what MOVEFILE_REPLACE_EXISTING asks for and what
+// renaming to a new name needs anyway; nothing is copied across volumes.
+void k_MoveFileExW(X86 *c) {
+    std::string from = win32_host_path_op(gm_wstr(arg(c, 0)), WIN32_FILE_RENAME_SRC);
+    std::string to = win32_host_path_op(gm_wstr(arg(c, 1)), WIN32_FILE_RENAME_DST);
+    if (from.empty() || to.empty()) {
+        set_last_error(ERROR_FILE_NOT_FOUND_);
+        set_eax(c, 0);
+        return;
+    }
+    int rc = os_rename(from.c_str(), to.c_str());
+    win32_invalidate_dir_cache();
+    set_eax(c, rc == 0 ? 1 : 0);
+}
+
+// LockFile and UnlockFile(hFile, low, high, lowLength, highLength): nothing
+// else opens a guest file, so every lock is granted and released.
+void k_LockFile(X86 *c) {
+    set_eax(c, 1);
+}
+
+// HeapCompact(hHeap, dwFlags): no free space to return.
+void k_HeapCompact(X86 *c) {
+    set_eax(c, 0);
+}
+// HeapWalk(hHeap, lpEntry): no walk to make.
+void k_HeapWalk(X86 *c) {
+    set_last_error(ERROR_NO_MORE_ITEMS_);
+    set_eax(c, 0);
+}
+
+// ExpandEnvironmentStringsA(lpSrc, lpDst, nSize): no environment syntax of
+// the guest's reaches the runtime, so the string passes through. The return
+// is what fits - stored characters, or the size the whole string needs with
+// its terminator.
+void k_ExpandEnvironmentStringsA(X86 *c) {
+    std::string text = gm_str(arg(c, 0));
+    const uint32_t dst = arg(c, 1), size = arg(c, 2);
+    if (dst && size >= text.size() + 1) {
+        gm_put_str(dst, text.c_str(), size);
+        set_eax(c, (uint32_t)text.size());
+    } else {
+        set_eax(c, (uint32_t)(text.size() + 1));
+    }
+}
+
+// The locale by-name functions over the one locale the runtime has: the
+// default one, 0x0409, and no other. A name answer is the length with the
+// terminator, as the API's is.
+void k_GetUserDefaultLocaleName(X86 *c) {
+    const uint32_t buf = arg(c, 0), cap = arg(c, 1);
+    set_eax(c, buf && cap >= 6 ? gm_put_wstr(buf, "en-US", cap) + 1 : 0);
+}
+void k_LCIDToLocaleName(X86 *c) {
+    const uint32_t lcid = arg(c, 0), buf = arg(c, 1), cap = arg(c, 2);
+    set_eax(c, buf && cap >= 6 && (lcid == 0x0409u || lcid == 0 || lcid == 0x400u)
+                   ? gm_put_wstr(buf, "en-US", cap) + 1
+                   : 0);
+}
+void k_LocaleNameToLCID(X86 *c) {
+    const uint32_t name = arg(c, 0);
+    const std::string text = name ? gm_str(name, 85) : std::string();
+    set_eax(c, text.empty() || os_strcasecmp(text.c_str(), "en-US") == 0 ? 0x0409u : 0);
+}
+void k_IsValidLocaleName(X86 *c) {
+    const uint32_t name = arg(c, 0);
+    set_eax(c, name && os_strcasecmp(gm_str(name, 85).c_str(), "en-US") == 0);
+}
+
+// The rest answer "not available", which is what the runtime has: no named
+// temporary to hand out, no pipe or process to create, no exit code to read,
+// no message text, and no delayed import to resolve.
+void k_Unavailable(X86 *c) {
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED_);
+    set_eax(c, 0);
+}
+
+// -------------------------------------------------------------------------
+// ntdll: what Wine's msvcrt.dll imports when a game loads it as a guest
+// module. All cdecl except the NT status calls.
+// -------------------------------------------------------------------------
+// Wine's debug channel protocol, unchanged in a PE build: no class has
+// tracing enabled, a header writes nothing, an output line is accepted whole,
+// and the string the channel keeps is the caller's own.
+void n_wine_dbg_get_channel_flags(X86 *c) {
+    set_eax(c, 0);
+}
+void n_wine_dbg_header(X86 *c) {
+    set_eax(c, 0);
+}
+void n_wine_dbg_output(X86 *c) {
+    set_eax(c, arg(c, 0) ? (uint32_t)gm_str(arg(c, 0), 0x10000).size() : 0);
+}
+void n_wine_dbg_strdup(X86 *c) {
+    set_eax(c, arg(c, 0));
+}
+
+// LdrAddRefDll(Flags, DllHandle): every module stays mapped for the run.
+void n_LdrAddRefDll(X86 *c) {
+    set_eax(c, 0); // STATUS_SUCCESS
+}
+
+// RtlTimeToSecondsSince1970(Time, Seconds): the same instant as a Unix time.
+void n_RtlTimeToSecondsSince1970(X86 *c) {
+    const uint32_t time = arg(c, 0), out = arg(c, 1);
+    if (gm_valid(time, 8) && out)
+        wr32(out, (uint32_t)((rd64(time) - 116444736000000000ull) / 10000000ull));
+    set_eax(c, 1);
+}
+
+// A bit map is a count of bits over an array of words, bit i being bit i % 32
+// of word i / 32: (Header, Buffer, Size), then (Header, Index, Count).
+void n_RtlInitializeBitMap(X86 *c) {
+    const uint32_t header = arg(c, 0);
+    if (gm_valid(header, 8)) {
+        wr32(header, arg(c, 2));
+        wr32(header + 4, arg(c, 1));
+    }
+}
+static bool bit_map_words(X86 *c, uint32_t &buffer, uint32_t &size) {
+    const uint32_t header = arg(c, 0);
+    if (!gm_valid(header, 8))
+        return false;
+    size = rd32(header), buffer = rd32(header + 4);
+    return true;
+}
+void n_RtlSetBits(X86 *c) {
+    uint32_t buffer, size;
+    if (!bit_map_words(c, buffer, size))
+        return;
+    for (uint32_t i = arg(c, 1), n = arg(c, 2); n && i < size && gm_valid(buffer + 4 * (i >> 5), 4);
+         ++i, --n)
+        wr32(buffer + 4 * (i >> 5), rd32(buffer + 4 * (i >> 5)) | (1u << (i & 31)));
+}
+static void bit_map_query(X86 *c, bool want_set) {
+    uint32_t buffer, size;
+    if (!bit_map_words(c, buffer, size)) {
+        set_eax(c, 0);
+        return;
+    }
+    bool all = true;
+    for (uint32_t i = arg(c, 1), n = arg(c, 2); n && all; ++i, --n) {
+        const bool set = i < size && gm_valid(buffer + 4 * (i >> 5), 4) &&
+                         (rd32(buffer + 4 * (i >> 5)) >> (i & 31)) & 1;
+        all = set == want_set;
+    }
+    set_eax(c, all);
+}
+void n_RtlAreBitsSet(X86 *c) {
+    bit_map_query(c, true);
+}
+void n_RtlAreBitsClear(X86 *c) {
+    bit_map_query(c, false);
+}
+
+// The native file API, which a game reaches by name: the Vista-era
+// "fileextd" helpers (GetFileInformationByHandleEx and OpenFileById for XP)
+// resolve NtCreateFile, NtQueryInformationFile, NtQueryDirectoryFile and
+// RtlNtStatusToDosError through GetProcAddress, and each of their stubs
+// tail-jumps to what it resolved, so the shim sees a stdcall frame. Every
+// handle is the Win32 one, so NtCreateFile's result goes to ReadFile and
+// CloseHandle unchanged.
+namespace {
+
+constexpr uint32_t NT_SUCCESS_ = 0;
+constexpr uint32_t NT_UNSUCCESSFUL_ = 0xc0000001u;
+constexpr uint32_t NT_NOT_IMPLEMENTED_ = 0xc0000002u;
+constexpr uint32_t NT_INVALID_INFO_CLASS_ = 0xc0000003u;
+constexpr uint32_t NT_INFO_LENGTH_MISMATCH_ = 0xc0000004u;
+constexpr uint32_t NT_BUFFER_OVERFLOW_ = 0x80000005u;
+constexpr uint32_t NT_NO_MORE_FILES_ = 0x80000006u;
+constexpr uint32_t NT_INVALID_HANDLE_ = 0xc0000008u;
+constexpr uint32_t NT_INVALID_PARAMETER_ = 0xc000000du;
+constexpr uint32_t NT_NO_SUCH_FILE_ = 0xc000000fu;
+constexpr uint32_t NT_ACCESS_DENIED_ = 0xc0000022u;
+constexpr uint32_t NT_BUFFER_TOO_SMALL_ = 0xc0000023u;
+constexpr uint32_t NT_OBJECT_NAME_NOT_FOUND_ = 0xc0000034u;
+constexpr uint32_t NT_OBJECT_PATH_NOT_FOUND_ = 0xc000003au;
+constexpr uint32_t NT_SHARING_VIOLATION_ = 0xc0000043u;
+
+// UTF-16LE at a guest address: a counted number of bytes, no terminator.
+std::vector<uint16_t> nt_read_utf16(uint32_t buffer, uint32_t bytes) {
+    std::vector<uint16_t> units;
+    if (!buffer || !gm_valid(buffer, bytes))
+        return units;
+    for (uint32_t i = 0; i + 1 < bytes; i += 2)
+        units.push_back(rd16(buffer + i));
+    return units;
+}
+
+std::string nt_utf8(const std::vector<uint16_t> &units) {
+    std::string out;
+    for (size_t i = 0; i < units.size(); ++i) {
+        uint32_t u = units[i];
+        if (u >= 0xd800 && u < 0xdc00 && i + 1 < units.size() && units[i + 1] >= 0xdc00 &&
+            units[i + 1] < 0xe000) {
+            u = 0x10000 + ((u - 0xd800) << 10) + (units[i + 1] - 0xdc00);
+            ++i;
+        }
+        if (u >= 0xd800 && u < 0xe000)
+            u = 0xfffd;
+        if (u < 0x80) {
+            out += (char)u;
+        } else if (u < 0x800) {
+            out += (char)(0xc0 | (u >> 6));
+            out += (char)(0x80 | (u & 0x3f));
+        } else if (u < 0x10000) {
+            out += (char)(0xe0 | (u >> 12));
+            out += (char)(0x80 | ((u >> 6) & 0x3f));
+            out += (char)(0x80 | (u & 0x3f));
+        } else {
+            out += (char)(0xf0 | (u >> 18));
+            out += (char)(0x80 | ((u >> 12) & 0x3f));
+            out += (char)(0x80 | ((u >> 6) & 0x3f));
+            out += (char)(0x80 | (u & 0x3f));
+        }
+    }
+    return out;
+}
+
+// UTF-8 to UTF-16LE. A byte that opens no character is U+FFFD, which is what
+// gm_put_wstr makes of it too.
+std::vector<uint16_t> nt_utf16(const std::string &s) {
+    std::vector<uint16_t> units;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char b = (unsigned char)s[i];
+        uint32_t u = 0xfffd, need = 0, minimum = 0;
+        if (b < 0x80) {
+            u = b;
+        } else if (b >= 0xc2 && b <= 0xdf) {
+            u = b & 0x1f, need = 1, minimum = 0x80;
+        } else if (b >= 0xe0 && b <= 0xef) {
+            u = b & 0x0f, need = 2, minimum = 0x800;
+        } else if (b >= 0xf0 && b <= 0xf4) {
+            u = b & 0x07, need = 3, minimum = 0x10000;
+        }
+        size_t j = i + 1;
+        for (; need && j < s.size() && ((unsigned char)s[j] & 0xc0) == 0x80; --need, ++j)
+            u = (u << 6) | ((unsigned char)s[j] & 0x3f);
+        if (need || u < minimum || (u >= 0xd800 && u < 0xe000))
+            u = 0xfffd, j = i + 1;
+        if (u >= 0x10000) {
+            units.push_back((uint16_t)(0xd800 + ((u - 0x10000) >> 10)));
+            units.push_back((uint16_t)(0xdc00 + ((u - 0x10000) & 0x3ff)));
+        } else {
+            units.push_back((uint16_t)u);
+        }
+        i = j;
+    }
+    return units;
+}
+
+// A UNICODE_STRING names itself by Length, never by a terminator.
+std::string nt_unicode_string(uint32_t us) {
+    if (!us || !gm_valid(us, 8))
+        return std::string();
+    return nt_utf8(nt_read_utf16(rd32(us + 4), rd16(us)));
+}
+
+// The path a file handle was opened by, as the guest spells it.
+std::string nt_handle_guest_path(const HObj &o) {
+    return o.guest_path.empty() ? win32_guest_path(o.path) : o.guest_path;
+}
+
+void nt_set_iosb(uint32_t iosb, uint32_t status, uint32_t information) {
+    if (gm_valid(iosb, 8)) {
+        wr32(iosb, status);
+        wr32(iosb + 4, information);
+    }
+}
+
+// The status for a failed open, by the error the Win32 layer left behind.
+uint32_t nt_open_status() {
+    switch (get_last_error()) {
+    case ERROR_FILE_NOT_FOUND_:
+        return NT_OBJECT_NAME_NOT_FOUND_;
+    case ERROR_PATH_NOT_FOUND_:
+        return NT_OBJECT_PATH_NOT_FOUND_;
+    case ERROR_ACCESS_DENIED_:
+        return NT_ACCESS_DENIED_;
+    case ERROR_SHARING_VIOLATION_:
+        return NT_SHARING_VIOLATION_;
+    default:
+        return NT_UNSUCCESSFUL_;
+    }
+}
+
+// What NtQueryDirectoryFile answers about one entry, by class: where
+// FileNameLength and FileName go, and whether a short name or a file ID sits
+// between them. Every class opens with the same fixed part - the offset of
+// the next entry, the index, four times, the size and the allocation size,
+// the attributes - and all but the first then add EaSize at 60.
+struct NtDirClass {
+    uint32_t cls;
+    uint32_t length_at;
+    uint32_t name_at;
+    int id_at; // -1: the class carries no file ID
+    bool short_name;
+};
+const NtDirClass k_nt_dir_classes[] = {
+    {1, 60, 0x40, -1, false},    // FileDirectoryInformation
+    {2, 64, 0x44, -1, false},    // FileFullDirectoryInformation
+    {3, 64, 0x5e, -1, true},     // FileBothDirectoryInformation
+    {35, 64, 0x4c, 0x44, false}, // FileIdFullDirectoryInformation
+    {37, 64, 0x66, 0x5e, true},  // FileIdBothDirectoryInformation
+};
+
+// One entry at `at`, with `cap` bytes left in the buffer. Returns the
+// entry's size, eight-byte aligned as the native structures are, or 0 when
+// it does not fit whole.
+uint32_t nt_put_dir_entry(uint32_t at, uint32_t cap, const std::string &name, const OsStat &st,
+                          const NtDirClass &k) {
+    const std::vector<uint16_t> units = nt_utf16(name);
+    const uint32_t size = (k.name_at + 2u * (uint32_t)units.size() + 7u) & ~7u;
+    if (size > cap || !gm_valid(at, size))
+        return 0;
+    memset(g_mem + at, 0, size);
+    put_filetime(at + 8, st.ctime);
+    put_filetime(at + 16, st.atime);
+    put_filetime(at + 24, st.mtime);
+    put_filetime(at + 32, st.ctime);
+    const uint64_t bytes = st.is_dir ? 0 : (uint64_t)st.size;
+    wr64(at + 40, bytes);
+    wr64(at + 48, (bytes + 0xfffu) & ~0xfffull);
+    wr32(at + 56, attrs_for(st));
+    if (k.cls != 1)
+        wr32(at + 60, 0); // EaSize
+    wr32(at + k.length_at, 2u * (uint32_t)units.size());
+    // ShortNameLength stays 0, and so does a file ID: the runtime has no
+    // file index to give, here any more than in BY_HANDLE_FILE_INFORMATION.
+    for (size_t i = 0; i < units.size(); ++i)
+        wr16(at + k.name_at + 2u * (uint32_t)i, units[i]);
+    return size;
+}
+
+} // namespace
+
+// NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+// AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+// CreateOptions, EaBuffer, EaLength).
+//
+// A name opens as CreateFileW would open it. An NT path names the root of
+// the guest's drive first (\??\C:\dir\file); a plain one is relative to the
+// RootDirectory handle. An open by file ID - the 8 or 16 raw bytes of a
+// FILE_ID_DESCRIPTOR, sent under a directory handle - finds nothing: this
+// runtime gives no file index to reopen by, so the caller is told what
+// Windows tells it about an ID that is no longer any file's, and keeps its
+// own path for that case.
+void n_NtCreateFile(X86 *c) {
+    const uint32_t phandle = arg(c, 0), access = arg(c, 1), oa = arg(c, 2), iosb = arg(c, 3);
+    const uint32_t disposition = arg(c, 7);
+    const uint32_t caller = gm_valid(c->r[R_ESP], 4) ? rd32(c->r[R_ESP]) : 0;
+    uint32_t status = NT_INVALID_PARAMETER_, information = 0, handle = 0;
+    HObj *root = nullptr;
+    std::string name, what = "a bad OBJECT_ATTRIBUTES";
+    if (gm_valid(oa, 16)) {
+        status = NT_SUCCESS_;
+        const uint32_t root_handle = rd32(oa + 4), us = rd32(oa + 8);
+        root = root_handle ? handle_get(root_handle, H_FILE) : nullptr;
+        if (root_handle && !root) {
+            status = NT_INVALID_HANDLE_;
+        } else if (root && us && gm_valid(us, 8) && rd16(us) == rd16(us + 2) &&
+                   (rd16(us) == 8 || rd16(us) == 16)) {
+            // A file ID: MaximumLength equals Length for the raw bytes of a
+            // FILE_ID_DESCRIPTOR, where a path has room for a terminator.
+            status = rd16(us) == 8 ? NT_NO_SUCH_FILE_ : NT_INVALID_PARAMETER_;
+            char text[320];
+            snprintf(text, sizeof text, "file ID %016llx under \"%s\"",
+                     (unsigned long long)(gm_valid(rd32(us + 4), 8) ? rd64(rd32(us + 4)) : 0),
+                     nt_handle_guest_path(*root).c_str());
+            what = rd16(us) == 8 ? text : "an object ID";
+        } else {
+            name = nt_unicode_string(us);
+        }
+    }
+    if (status == NT_SUCCESS_) {
+        std::string path = name;
+        if (root) {
+            path = nt_handle_guest_path(*root);
+            if (!name.empty())
+                path += "\\" + name;
+        } else if (name.compare(0, 4, "\\??\\") == 0) {
+            path = name.substr(4);
+        } else if (name.compare(0, 12, "\\DosDevices\\") == 0) {
+            path = name.substr(12);
+        }
+        what = path;
+        // The access rights as CreateFileW spells them: a right to write or
+        // delete is GENERIC_WRITE, and every other open reads.
+        const bool write = (access & 0x00010006u) != 0;
+        uint32_t win32_access = 0x80000000u;
+        if (write)
+            win32_access = (access & 0x80020089u) ? 0xc0000000u : 0x40000000u;
+        uint32_t disp = 0;
+        switch (disposition) {
+        case 1:
+            disp = 2, information = 0; // FILE_SUPERSEDE: superseded
+            break;
+        case 2:
+            disp = 1, information = 2; // FILE_CREATE: created
+            break;
+        case 3:
+            disp = 3, information = 1; // FILE_OPEN: opened
+            break;
+        case 4:
+            disp = 5, information = 1; // FILE_OPEN_IF: opened, as far as the caller can tell
+            break;
+        case 5:
+            disp = 4, information = 3; // FILE_OVERWRITE: overwritten
+            break;
+        case 6:
+            disp = 2, information = 3; // FILE_OVERWRITE_IF
+            break;
+        default:
+            status = NT_INVALID_PARAMETER_;
+            break;
+        }
+        if (status == NT_SUCCESS_) {
+            handle = open_guest_file(path, win32_access, disp);
+            if (handle == INVALID_HANDLE_VALUE_) {
+                status = nt_open_status(), handle = 0; // and FILE_DOES_NOT_EXIST below
+            } else {
+                handles()[handle].guest_path = full_path_named(path);
+            }
+        }
+    }
+    if (recomp_env("TRACE_FILES"))
+        LOGW("file: NtCreateFile(%s, access %08x, disposition %u) -> %08x, from %08x", what.c_str(),
+             access, disposition, status, caller);
+    const bool ok = status == NT_SUCCESS_;
+    nt_set_iosb(iosb, status, ok ? information : 4); // FILE_DOES_NOT_EXIST
+    if (ok && gm_valid(phandle, 4))
+        wr32(phandle, handle);
+    set_eax(c, status);
+}
+
+// NtQueryInformationFile(Handle, IoStatusBlock, FileInformation, Length,
+// FileInformationClass): what a caller reads back about a file or directory
+// itself - its standard information, its name on its volume, its position -
+// in the layouts of wdm.h's NtQueryInformationFile records.
+void n_NtQueryInformationFile(X86 *c) {
+    const uint32_t handle = arg(c, 0), iosb = arg(c, 1), info = arg(c, 2), length = arg(c, 3);
+    const uint32_t cls = arg(c, 4);
+    HObj *o = handle_get(handle, H_FILE);
+    OsStat st{};
+    uint32_t status = NT_INVALID_HANDLE_, written = 0;
+    if (o && o->fd >= 0 && os_fd_stat(o->fd, &st) == 0) {
+        status = NT_INVALID_INFO_CLASS_;
+        const uint32_t needed = cls == 4    ? 0x28
+                                : cls == 5  ? 0x18
+                                : cls == 9  ? 4
+                                : cls == 14 ? 8
+                                            : 0;
+        if (needed && (!length || !gm_valid(info, length) || length < needed))
+            status = NT_INFO_LENGTH_MISMATCH_;
+        else if (needed) {
+            memset(g_mem + info, 0, needed);
+            switch (cls) {
+            case 4: // FileBasicInformation
+                put_filetime(info, st.ctime);
+                put_filetime(info + 8, st.atime);
+                put_filetime(info + 16, st.mtime);
+                put_filetime(info + 24, st.ctime);
+                wr32(info + 32, attrs_for(st));
+                status = NT_SUCCESS_, written = needed;
+                break;
+            case 5: { // FileStandardInformation
+                const uint64_t bytes = st.is_dir ? 0 : (uint64_t)st.size;
+                wr64(info, (bytes + 0xfffu) & ~0xfffull);
+                wr64(info + 8, bytes);
+                g_mem[info + 16] = 1;              // NumberOfLinks
+                g_mem[info + 18] = st.is_dir != 0; // Directory
+                status = NT_SUCCESS_, written = needed;
+                break;
+            }
+            case 9: { // FileNameInformation: the path from the root of the drive
+                std::string name = nt_handle_guest_path(*o);
+                if (name.size() >= 2 && name[1] == ':')
+                    name = name.substr(2);
+                const std::vector<uint16_t> units = nt_utf16(name);
+                wr32(info, 2u * (uint32_t)units.size());
+                const uint32_t room =
+                    std::min<uint32_t>(length - 4, 2u * (uint32_t)units.size()) & ~1u;
+                for (uint32_t i = 0; i < room / 2; ++i)
+                    wr16(info + 4 + 2 * i, units[i]);
+                status = room == 2u * (uint32_t)units.size() ? NT_SUCCESS_ : NT_BUFFER_OVERFLOW_;
+                written = 4 + room;
+                break;
+            }
+            case 14: // FilePositionInformation
+                wr64(info, (uint64_t)std::max<int64_t>(0, os_fd_seek(o->fd, 0, OS_SEEK_CUR)));
+                status = NT_SUCCESS_, written = needed;
+                break;
+            }
+        }
+    }
+    nt_set_iosb(iosb, status, written);
+    set_eax(c, status);
+}
+
+// NtQueryDirectoryFile(FileHandle, Event, ApcRoutine, ApcContext,
+// IoStatusBlock, FileInformation, Length, FileInformationClass,
+// ReturnSingleEntry, FileName, RestartScan): a directory handle's entries,
+// as many as fit and after the FileName pattern, if any. The handle keeps
+// its place between calls the way a FindFirstFile handle does, until a
+// restart or the end of the listing.
+void n_NtQueryDirectoryFile(X86 *c) {
+    const uint32_t handle = arg(c, 0), iosb = arg(c, 4), info = arg(c, 5), length = arg(c, 6);
+    const uint32_t cls = arg(c, 7);
+    const bool single = arg(c, 8) != 0, restart = arg(c, 10) != 0;
+    HObj *o = handle_get(handle, H_FILE);
+    OsStat st{};
+    uint32_t status = NT_INVALID_HANDLE_, written = 0;
+    const NtDirClass *k = nullptr;
+    for (const NtDirClass &candidate : k_nt_dir_classes)
+        if (candidate.cls == cls)
+            k = &candidate;
+    if (o && o->fd >= 0 && os_fd_stat(o->fd, &st) == 0) {
+        status = NT_INVALID_INFO_CLASS_;
+        if (k) {
+            status = NT_NOT_IMPLEMENTED_;
+            if (length && gm_valid(info, length) && st.is_dir) {
+                if (restart || o->matches.empty()) {
+                    o->matches.clear(), o->match_paths.clear(), o->find_pos = 0;
+                    if (g_file_list) {
+                        struct Ctx {
+                            HObj *o;
+                        } ctx{o};
+                        std::string rel = normalised_relative(nt_handle_guest_path(*o));
+                        g_file_list(
+                            rel.c_str(),
+                            [](void *p, const char *nm, const char *host) {
+                                HObj *ob = ((Ctx *)p)->o;
+                                ob->matches.push_back(nm);
+                                ob->match_paths.push_back(host);
+                            },
+                            &ctx);
+                    } else {
+                        for (const auto &kv : listing(o->path)) {
+                            o->matches.push_back(kv.second);
+                            o->match_paths.push_back(o->path + "/" + kv.second);
+                        }
+                    }
+                }
+                const std::string pattern = nt_unicode_string(arg(c, 9));
+                uint32_t at = info, cap = length, entries = 0, last = 0;
+                bool would_not_fit = false;
+                size_t i = o->find_pos;
+                while (i < o->matches.size() && !would_not_fit) {
+                    const std::string &entry = o->matches[i];
+                    OsStat est{};
+                    ++i;
+                    if (!pattern.empty() && !wildcard_match(pattern.c_str(), entry.c_str()))
+                        continue;
+                    if (os_stat(o->match_paths[i - 1].c_str(), &est) != 0)
+                        continue;
+                    const uint32_t size = nt_put_dir_entry(at, cap, entry, est, *k);
+                    if (!size) {
+                        would_not_fit = true, --i;
+                        break;
+                    }
+                    if (last)
+                        wr32(last, at - last);
+                    last = at, at += size, cap -= size, ++entries;
+                    if (single)
+                        break;
+                }
+                o->find_pos = i;
+                if (!entries)
+                    status = would_not_fit ? NT_BUFFER_TOO_SMALL_ : NT_NO_MORE_FILES_;
+                else
+                    status = NT_SUCCESS_, written = at - info;
+                if (recomp_env("TRACE_FILES"))
+                    LOGW("file: NtQueryDirectoryFile(class %u, pattern \"%s\") -> %08x, %u "
+                         "entries, %u bytes",
+                         cls, pattern.c_str(), status, entries, written);
+            }
+        }
+    }
+    nt_set_iosb(iosb, status, written);
+    set_eax(c, status);
+}
+
+// RtlNtStatusToDosError(Status): the Win32 error for what the native calls
+// answer and for the failures every program meets, as ntdll maps them.
+// A status it has no entry for is ERROR_MR_MID_NOT_FOUND.
+void n_RtlNtStatusToDosError(X86 *c) {
+    uint32_t error = 317; // ERROR_MR_MID_NOT_FOUND
+    switch (arg(c, 0)) {
+    case NT_SUCCESS_:
+        error = ERROR_SUCCESS_;
+        break;
+    case 0xc0000005u: // STATUS_ACCESS_VIOLATION
+        error = 998;  // ERROR_NOACCESS
+        break;
+    case NT_INVALID_HANDLE_:
+        error = ERROR_INVALID_HANDLE_;
+        break;
+    case NT_INVALID_PARAMETER_:
+    case NT_INFO_LENGTH_MISMATCH_:
+        error = ERROR_INVALID_PARAMETER_;
+        break;
+    case NT_NO_SUCH_FILE_:
+    case NT_OBJECT_NAME_NOT_FOUND_:
+        error = ERROR_FILE_NOT_FOUND_;
+        break;
+    case NT_NOT_IMPLEMENTED_:
+        error = ERROR_CALL_NOT_IMPLEMENTED_;
+        break;
+    case NT_ACCESS_DENIED_:
+        error = ERROR_ACCESS_DENIED_;
+        break;
+    case NT_BUFFER_TOO_SMALL_:
+        error = 122; // ERROR_INSUFFICIENT_BUFFER
+        break;
+    case NT_OBJECT_PATH_NOT_FOUND_:
+        error = ERROR_PATH_NOT_FOUND_;
+        break;
+    case NT_SHARING_VIOLATION_:
+        error = 32; // ERROR_SHARING_VIOLATION
+        break;
+    case NT_INVALID_INFO_CLASS_:
+        error = 124; // ERROR_INVALID_LEVEL
+        break;
+    case NT_UNSUCCESSFUL_:
+        error = 31; // ERROR_GEN_FAILURE
+        break;
+    case NT_NO_MORE_FILES_:
+        error = ERROR_NO_MORE_FILES_;
+        break;
+    case NT_BUFFER_OVERFLOW_:
+        error = ERROR_MORE_DATA_;
+        break;
+    }
+    set_eax(c, error);
 }
 
 // -------------------------------------------------------------------------
@@ -4890,6 +5801,13 @@ void k_CompareStringW(X86 *c) {
     }
     int r = (flags & 1) ? os_strcasecmp(a.c_str(), b.c_str()) : strcmp(a.c_str(), b.c_str());
     set_eax(c, r < 0 ? 1 : r == 0 ? 2 : 3);
+}
+
+// lstrcmpiA(a, b): case-insensitive, with -1, 0 or 1 for the callers that
+// test the sign. cgD3D9.dll and d3dcompiler_43.dll compare names with it.
+void k_lstrcmpiA(X86 *c) {
+    int r = os_strcasecmp(gm_str(arg(c, 0)).c_str(), gm_str(arg(c, 1)).c_str());
+    set_eax(c, r < 0 ? uint32_t(-1) : r > 0 ? 1u : 0u);
 }
 
 // A minimal en-US locale: the CRT asks for decimal separators and date order.
@@ -5242,9 +6160,14 @@ void sched_drive_release(void) {
 // ---------------------------------------------------------------------------
 // Encoding-independent bodies shared by the ANSI and wide import tables.
 void create_file_named(X86 *c, const std::string &name) {
+    set_eax(c, open_guest_file(name, arg(c, 1), arg(c, 4)));
+}
+
+// CreateFileA/W's open, and NtCreateFile's with its rights translated: the
+// handle, or INVALID_HANDLE_VALUE and the last error.
+uint32_t open_guest_file(const std::string &name, uint32_t access, uint32_t disp) {
     if (recomp_env("TRACE_FILES"))
         LOGW("file: open \"%s\" -> \"%s\"", name.c_str(), win32_host_path(name).c_str());
-    uint32_t access = arg(c, 1), disp = arg(c, 4);
     bool want_write = (access & 0x40000000u) != 0; // GENERIC_WRITE
     bool create = (disp == 1 || disp == 2 || disp == 4 || disp == 5);
     // A create or a truncation is a write from the start. Writing to an
@@ -5258,8 +6181,7 @@ void create_file_named(X86 *c, const std::string &name) {
     if (host.empty()) {
         set_last_error(ERROR_FILE_NOT_FOUND_);
         LOGV("CreateFileA(%s): not found", name.c_str());
-        set_eax(c, INVALID_HANDLE_VALUE_);
-        return;
+        return INVALID_HANDLE_VALUE_;
     }
     int flags = want_write ? (access & 0x80000000u ? OS_O_RDWR : OS_O_WRONLY) : OS_O_RDONLY;
     int wanted = flags;
@@ -5284,14 +6206,14 @@ void create_file_named(X86 *c, const std::string &name) {
     int fd = os_fd_open(host.c_str(), flags);
     if (fd < 0) {
         set_last_error(ERROR_FILE_NOT_FOUND_);
-        set_eax(c, INVALID_HANDLE_VALUE_);
-        return;
+        return INVALID_HANDLE_VALUE_;
     }
     if (create)
         win32_invalidate_dir_cache();
     uint32_t h = handle_new(H_FILE);
     handles()[h].fd = fd;
     handles()[h].path = host;
+    handles()[h].guest_path = full_path_named(name);
     if (deferred) {
         handles()[h].write_pending = true;
         handles()[h].write_flags = wanted;
@@ -5300,7 +6222,7 @@ void create_file_named(X86 *c, const std::string &name) {
     set_last_error(ERROR_SUCCESS_);
     LOGV("CreateFileA(%s) -> %s handle %08x%s", name.c_str(), host.c_str(), h,
          deferred ? " (write tier at the first write)" : "");
-    set_eax(c, h);
+    return h;
 }
 
 void get_file_attributes_named(X86 *c, const std::string &name) {
@@ -5779,6 +6701,12 @@ void k_GetSystemTimeAsFileTime(X86 *c) {
     set_eax(c, 0);
 }
 
+// NtQuerySystemTime(SystemTime), for ntdll: now, in the same units.
+void n_NtQuerySystemTime(X86 *c) {
+    k_GetSystemTimeAsFileTime(c);
+    set_eax(c, 0); // STATUS_SUCCESS
+}
+
 // The 64-bit form of the same machine. Every field is a ULONGLONG, so the
 // structure is 64 bytes and each value is written as a pair of dwords.
 void k_GlobalMemoryStatusEx(X86 *c) {
@@ -6009,6 +6937,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "WriteFile", 5, k_WriteFile},
     {"KERNEL32.dll", "SetFilePointer", 4, k_SetFilePointer},
     {"KERNEL32.dll", "GetFileSize", 2, k_GetFileSize},
+    {"KERNEL32.dll", "GetFileInformationByHandle", 2, k_GetFileInformationByHandle},
     {"KERNEL32.dll", "CloseHandle", 1, k_CloseHandle},
     {"KERNEL32.dll", "FlushFileBuffers", 1, k_FlushFileBuffers},
     {"KERNEL32.dll", "SetEndOfFile", 1, k_SetEndOfFile},
@@ -6128,6 +7057,8 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "CreateSemaphoreA", 4, k_CreateSemaphoreA},
     {"KERNEL32.dll", "ReleaseSemaphore", 3, k_ReleaseSemaphore},
     {"KERNEL32.dll", "CreateEventA", 4, k_CreateEventA},
+    {"KERNEL32.dll", "OpenEventA", 3, k_OpenEventA},
+    {"KERNEL32.dll", "DeviceIoControl", 8, k_DeviceIoControl},
     {"KERNEL32.dll", "ResetEvent", 1, k_ResetEvent},
     {"KERNEL32.dll", "CreateMutexA", 3, k_CreateMutexA},
     {"KERNEL32.dll", "WaitForSingleObject", 2, k_WaitForSingleObject},
@@ -6146,6 +7077,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetCurrentThreadId", 0, k_GetCurrentThreadId},
     {"KERNEL32.dll", "GetCurrentProcess", 0, k_GetCurrentProcess},
     {"KERNEL32.dll", "GetProcessTimes", 5, k_GetProcessTimes},
+    {"KERNEL32.dll", "SetThreadExecutionState", 1, k_SetThreadExecutionState},
     {"KERNEL32.dll", "GetThreadPriority", 1, k_GetThreadPriority},
     {"KERNEL32.dll", "SetThreadPriority", 2, k_SetThreadPriority},
     {"KERNEL32.dll", "ExitProcess", 1, k_ExitProcess},
@@ -6155,6 +7087,61 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "UnhandledExceptionFilter", 1, k_UnhandledExceptionFilter},
     {"KERNEL32.dll", "RaiseException", 4, k_RaiseException},
     {"KERNEL32.dll", "RtlUnwind", 4, k_RtlUnwind},
+    // ntdll, for Wine's msvcrt.dll loaded as a guest module
+    {"ntdll.dll", "RtlUnwind", 4, k_RtlUnwind},
+    {"ntdll.dll", "LdrAddRefDll", 2, n_LdrAddRefDll},
+    {"ntdll.dll", "NtQuerySystemTime", 1, n_NtQuerySystemTime},
+    {"ntdll.dll", "RtlTimeToSecondsSince1970", 2, n_RtlTimeToSecondsSince1970},
+    {"ntdll.dll", "RtlInitializeBitMap", 3, n_RtlInitializeBitMap},
+    {"ntdll.dll", "RtlSetBits", 3, n_RtlSetBits},
+    {"ntdll.dll", "RtlAreBitsSet", 3, n_RtlAreBitsSet},
+    {"ntdll.dll", "RtlAreBitsClear", 3, n_RtlAreBitsClear},
+    {"ntdll.dll", "NtQueryInformationFile", 5, n_NtQueryInformationFile},
+    {"ntdll.dll", "NtCreateFile", 11, n_NtCreateFile},
+    {"ntdll.dll", "NtQueryDirectoryFile", 11, n_NtQueryDirectoryFile},
+    {"ntdll.dll", "RtlNtStatusToDosError", 1, n_RtlNtStatusToDosError},
+    {"ntdll.dll", "__wine_dbg_get_channel_flags", ARGC_CDECL, n_wine_dbg_get_channel_flags},
+    {"ntdll.dll", "__wine_dbg_header", ARGC_CDECL, n_wine_dbg_header},
+    {"ntdll.dll", "__wine_dbg_output", ARGC_CDECL, n_wine_dbg_output},
+    {"ntdll.dll", "__wine_dbg_strdup", ARGC_CDECL, n_wine_dbg_strdup},
+    // What the runtime and SDK DLLs a game loads as guest modules import
+    {"KERNEL32.dll", "IsProcessorFeaturePresent", 1, k_IsProcessorFeaturePresent},
+    {"KERNEL32.dll", "DisableThreadLibraryCalls", 1, k_DisableThreadLibraryCalls},
+    {"KERNEL32.dll", "IsBadStringPtrA", 2, k_IsBadStringPtrA},
+    {"KERNEL32.dll", "IsBadStringPtrW", 2, k_IsBadStringPtrW},
+    {"KERNEL32.dll", "InitializeCriticalSectionEx", 3, k_InitializeCriticalSectionEx},
+    {"KERNEL32.dll", "GetFileSizeEx", 2, k_GetFileSizeEx},
+    {"KERNEL32.dll", "GetConsoleMode", 2, k_GetConsoleMode},
+    {"KERNEL32.dll", "SetConsoleMode", 2, k_ConsoleFails},
+    {"KERNEL32.dll", "WriteConsoleA", 5, k_ConsoleIo},
+    {"KERNEL32.dll", "WriteConsoleW", 5, k_ConsoleIo},
+    {"KERNEL32.dll", "ReadConsoleA", 5, k_ConsoleIo},
+    {"KERNEL32.dll", "ReadConsoleW", 5, k_ConsoleIo},
+    {"KERNEL32.dll", "ReadConsoleInputA", 4, k_ConsoleFails},
+    {"KERNEL32.dll", "ReadConsoleInputW", 4, k_ConsoleFails},
+    {"KERNEL32.dll", "PeekConsoleInputA", 4, k_ConsoleFails},
+    {"KERNEL32.dll", "GetNumberOfConsoleInputEvents", 2, k_ConsoleFails},
+    {"KERNEL32.dll", "VerifyConsoleIoHandle", 1, k_VerifyConsoleIoHandle},
+    {"KERNEL32.dll", "LockFile", 5, k_LockFile},
+    {"KERNEL32.dll", "UnlockFile", 5, k_LockFile},
+    {"KERNEL32.dll", "HeapCompact", 2, k_HeapCompact},
+    {"KERNEL32.dll", "HeapWalk", 2, k_HeapWalk},
+    {"KERNEL32.dll", "ExpandEnvironmentStringsA", 3, k_ExpandEnvironmentStringsA},
+    {"KERNEL32.dll", "GetUserDefaultLocaleName", 2, k_GetUserDefaultLocaleName},
+    {"KERNEL32.dll", "LCIDToLocaleName", 4, k_LCIDToLocaleName},
+    {"KERNEL32.dll", "LocaleNameToLCID", 2, k_LocaleNameToLCID},
+    {"KERNEL32.dll", "IsValidLocaleName", 1, k_IsValidLocaleName},
+    {"KERNEL32.dll", "GetLocaleInfoEx", 4, k_Unavailable},
+    {"KERNEL32.dll", "EnumSystemLocalesEx", 3, k_Unavailable},
+    {"KERNEL32.dll", "GetTimeFormatW", 6, k_Unavailable},
+    {"KERNEL32.dll", "GetTempFileNameA", 4, k_Unavailable},
+    {"KERNEL32.dll", "GetTempFileNameW", 4, k_Unavailable},
+    {"KERNEL32.dll", "CreatePipe", 4, k_Unavailable},
+    {"KERNEL32.dll", "CreateProcessW", 10, k_Unavailable},
+    {"KERNEL32.dll", "GetExitCodeProcess", 3, k_Unavailable},
+    {"KERNEL32.dll", "FormatMessageA", 7, k_Unavailable},
+    {"KERNEL32.dll", "DelayLoadFailureHook", 2, k_Unavailable},
+    {"KERNEL32.dll", "ResolveDelayLoadedAPI", 6, k_Unavailable},
     // strings, code pages, locale
     {"KERNEL32.dll", "lstrlenA", 1, k_lstrlenA},
     {"KERNEL32.dll", "lstrcpyA", 2, k_lstrcpyA},
@@ -6174,10 +7161,12 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "SystemTimeToFileTime", 2, k_SystemTimeToFileTime},
     {"KERNEL32.dll", "SystemTimeToTzSpecificLocalTime", 3, nullptr},
     {"KERNEL32.dll", "TzSpecificLocalTimeToSystemTime", 3, nullptr},
-    {"KERNEL32.dll", "MoveFileW", 2, nullptr},
+    {"KERNEL32.dll", "MoveFileW", 2, k_MoveFileExW},
+    {"KERNEL32.dll", "MoveFileExW", 3, k_MoveFileExW},
     {"KERNEL32.dll", "OpenProcess", 3, nullptr},
     {"KERNEL32.dll", "ExpandEnvironmentStringsW", 3, nullptr},
     {"KERNEL32.dll", "GetCurrentDirectoryW", 2, nullptr},
+    {"KERNEL32.dll", "SetCurrentDirectoryW", 1, k_SetCurrentDirectoryW},
     {"KERNEL32.dll", "VerLanguageNameW", 3, nullptr},
     {"KERNEL32.dll", "SearchPathW", 6, nullptr},
     {"KERNEL32.dll", "GetStringTypeA", 5, k_GetStringTypeA},
@@ -6188,6 +7177,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "LCMapStringA", 6, k_LCMapStringA},
     {"KERNEL32.dll", "LCMapStringW", 6, k_LCMapStringW},
     {"KERNEL32.dll", "CompareStringA", 6, k_CompareStringA},
+    {"KERNEL32.dll", "lstrcmpiA", 2, k_lstrcmpiA},
     {"KERNEL32.dll", "CompareStringW", 6, k_CompareStringW},
     {"KERNEL32.dll", "GetLocaleInfoA", 4, k_GetLocaleInfoA},
     {"KERNEL32.dll", "GetEnvironmentVariableA", 3, k_GetEnvironmentVariableA},

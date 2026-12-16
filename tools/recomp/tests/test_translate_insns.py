@@ -781,6 +781,26 @@ for _name, _prefix, _op in (("SQRTPS","","51"),("RSQRTPS","","52"),("RCPPS","","
                              ("RSQRTSS","f3","52"),("RCPSS","f3","53")):
     CASES.append(_decoded_case(_name, "0f1006 0f104e10 "+_prefix+"0f"+_op+"c1 0f1107 c3",
                               lambda rng: _sse_setup(rng,positive=True)))
+# Packed conversions between doubles and floats, each with a register
+# source: two values in from memory as xmm0, converted into xmm1, written back.
+CASES.append(_decoded_case("CVTPD2PS", "f20f1006 660f5ac8 0f1107 c3",
+                           lambda rng: _sse_setup(rng, special=True)))
+CASES.append(_decoded_case("CVTPS2PD", "0f1006 0f5ac8 660f1107 c3",
+                           lambda rng: _sse_setup(rng, special=True)))
+# Packed double arithmetic and the SSE2 integer forms DeathSpank's vector
+# math reaches for, each with its operands in registers and its result in
+# memory; the counts, the extracted word and the byte mask are the instruction's.
+for _name, _op in (("ADDPD","58"),("SUBPD","5c"),("MULPD","59"),("DIVPD","5e"),
+                   ("PSUBD","fa"),("PADDQ","d4"),("PSUBQ","fb"),("PMAXSW","ea")):
+    CASES.append(_decoded_case(_name, "0f1006 0f104e10 660f"+_op+"c8 660f1107 c3",
+                               lambda rng, _n=_name: _sse_setup(rng, special=_n in ("MULPD","DIVPD","ADDPD","SUBPD"))))
+for _name, _op, _count in (("PSRLQ","73d1","05"),("PSLLQ","73f1","03"),("PSRLD","72d1","07"),
+                           ("PSLLD","72f1","09"),("PSRAD","72e1","02"),("PSRLW","71d1","03")):
+    CASES.append(_decoded_case(_name + " immediate", "0f1006 660f"+_op+_count+" 0f1107 c3", _sse_setup))
+CASES.append(_decoded_case("PEXTRW", "0f1006 660fc5c803 8907 c3", _sse_setup))
+CASES.append(_decoded_case("PINSRW", "0f1006 660fc4c005 0f1107 c3", _sse_setup))
+CASES.append(_decoded_case("PMOVMSKB", "0f1006 660fd7c0 8907 c3", _sse_setup))
+CASES.append(_decoded_case("CVTDQ2PD", "0f1006 f30fe6c8 660f1107 c3", _sse_setup))
 for _name, _op in (("MOVHLPS","12"),("MOVLHPS","16")):
     CASES.append(_decoded_case(_name, "0f1006 0f104e10 0f"+_op+"c1 0f1107 c3", _sse_setup))
 CASES.append(_decoded_case("MOVMSKPS", "0f1006 0f50c0 8907 c3", _sse_setup))
@@ -1085,6 +1105,20 @@ def test_mmx_goes_to_the_mm_registers_and_xmm_forms_still_go_to_sse():
     assert "c->xmm[0][0] = s0_;" in text and "c->xmm[0][2] = 0u;" in text
     # MMX must not touch the SSE2 register file, nor the reverse.
     assert "c->xmm[0][0] = c->mm" not in text
+
+
+def test_femms_and_xlatb_translate_like_their_plainer_spellings():
+    """The D3DX math routines carry 3D Now! paths behind a CPUID check: FEMMS
+    empties the x87 tags like EMMS, and Ghidra spells the operandless XLAT
+    (D7) XLATB. Neither may stop an image over code no modern CPU selects."""
+    tr = T.Translator(NoImage(), {0x0D01E000}, Opts())
+    insns = T.parse_listing_text("0d01e000  XLATB\n0d01e001  FEMMS\n0d01e003  RET\n")
+    fn = T.Function(0x0D01E000, "femms", 4, insns)
+    fn.measure(NoImage())
+    tr.prepare(fn)
+    text = "\n".join(tr.translate(fn))
+    assert "xlat(c);" in text
+    assert "c->fpu_tag = 0xffffu;" in text
 
 
 def test_segment_register_loads_do_not_reach_the_flat_model():

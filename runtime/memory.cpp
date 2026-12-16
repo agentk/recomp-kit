@@ -63,6 +63,69 @@ struct WatchArm {
 };
 WatchArm g_watch_arm;
 
+} // namespace
+
+// The dispatch tables belong to the generated translation. Runtime-only
+// binaries - the test suites - have none, and over these empty ones the
+// tracer below finds no entry to arm.
+__attribute__((weak)) const uint32_t recomp_func_addrs[] = {0};
+__attribute__((weak)) void (*const recomp_base_ptrs[])(X86 *) = {nullptr};
+__attribute__((weak)) RecompHookFn recomp_hook_ptrs[] = {nullptr};
+__attribute__((weak)) uint8_t recomp_hooked[] = {0};
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// RECOMP_TRACE_FN=<hex address>[,<hex address>...]: a line when each listed
+// guest function is entered and one when it returns, with ESP and the
+// registers its arguments arrive in. How a run got somewhere is otherwise only
+// in the stack, and a routine that comes back with ESP somewhere else - an
+// SEH block entered without its exception, a tail call into another frame
+// size - says nothing until a caller reads the wrong slot. Installed through
+// the hook table every call site already consults, so an unnamed function
+// costs nothing; a mod hook on a traced function replaces the trace.
+// ---------------------------------------------------------------------------
+extern "C" void recomp_trace_fn(X86 *c, uint32_t index) {
+    const uint32_t fn = recomp_func_addrs[index], esp = c->r[R_ESP];
+    LOGW("trace: %08x enter esp=%08x ret=%08x ecx=%08x edx=%08x ebx=%08x ebp=%08x esi=%08x "
+         "edi=%08x stack=%08x %08x %08x %08x",
+         fn, esp, gm_valid(esp, 20) ? rd32(esp) : 0, c->r[R_ECX], c->r[R_EDX], c->r[R_EBX],
+         c->r[R_EBP], c->r[R_ESI], c->r[R_EDI], gm_valid(esp + 4, 16) ? rd32(esp + 4) : 0,
+         gm_valid(esp + 8, 12) ? rd32(esp + 8) : 0, gm_valid(esp + 12, 8) ? rd32(esp + 12) : 0,
+         gm_valid(esp + 16, 4) ? rd32(esp + 16) : 0);
+    recomp_base_ptrs[index](c);
+    LOGW("trace: %08x leave esp=%08x eax=%08x ecx=%08x edx=%08x ebx=%08x ebp=%08x esi=%08x "
+         "edi=%08x",
+         fn, c->r[R_ESP], c->r[R_EAX], c->r[R_ECX], c->r[R_EDX], c->r[R_EBX], c->r[R_EBP],
+         c->r[R_ESI], c->r[R_EDI]);
+}
+
+struct TraceArm {
+    TraceArm() {
+        const char *s = recomp_env("TRACE_FN");
+        if (!s || !*s)
+            return;
+        for (const char *p = s; *p;) {
+            char *end = nullptr;
+            const unsigned long long addr = strtoull(p, &end, 16);
+            if (end == p) {
+                while (*end && *end != ',')
+                    ++end;
+            } else {
+                const int32_t index = addr < GUEST_SIZE ? recomp_index_of((uint32_t)addr) : -1;
+                if (index < 0) {
+                    LOGW("RECOMP_TRACE_FN: %08llx is not a translated entry", addr);
+                } else {
+                    recomp_hook_ptrs[index] = recomp_trace_fn;
+                    __atomic_store_n(&recomp_hooked[index], (uint8_t)1, __ATOMIC_RELEASE);
+                }
+            }
+            p = *end ? end + 1 : end;
+        }
+    }
+};
+TraceArm g_trace_arm;
+
 // The host call stack names the generated function - fn_00xxxxxx - and that
 // name IS the guest address of the routine doing the writing, which is the
 // whole point. One line per write: a watched address in a reused stack slot is

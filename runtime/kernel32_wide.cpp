@@ -264,6 +264,12 @@ void k_GetWindowsDirectoryW(X86 *c) {
     set_eax(c, !arg(c, 0) || cap <= dir.size() ? (uint32_t)dir.size() + 1
                                                : gm_put_wstr(arg(c, 0), dir, cap));
 }
+void k_GetWindowsDirectoryA(X86 *c) {
+    const std::string dir = "C:\\Windows";
+    uint32_t cap = arg(c, 1);
+    set_eax(c, !arg(c, 0) || cap <= dir.size() ? (uint32_t)dir.size() + 1
+                                               : gm_put_str(arg(c, 0), dir.c_str(), cap));
+}
 void k_GetVolumeInformationW(X86 *c) {
     volume_information_named(c, gm_wstr(arg(c, 0)), true);
 }
@@ -1204,6 +1210,7 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "RemoveDirectoryW", 1, k_RemoveDirectoryW},
     {"KERNEL32.dll", "GetSystemDirectoryW", 2, k_GetSystemDirectoryW},
     {"KERNEL32.dll", "GetWindowsDirectoryW", 2, k_GetWindowsDirectoryW},
+    {"KERNEL32.dll", "GetWindowsDirectoryA", 2, k_GetWindowsDirectoryA},
     {"KERNEL32.dll", "GetVolumeInformationW", 8, k_GetVolumeInformationW},
     {"KERNEL32.dll", "GetDriveTypeW", 1, k_GetDriveTypeW},
     {"KERNEL32.dll", "GetLogicalDriveStringsW", 2, k_GetLogicalDriveStringsW},

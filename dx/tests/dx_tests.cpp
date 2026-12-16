@@ -3260,6 +3260,64 @@ static void test_cocreate_directsound8() {
     call_method(ds, 2);
 }
 
+// WMI, as "XInput and DirectInput" uses it: the locator comes from
+// CoCreateInstance, ConnectServer hands out the services, CreateInstanceEnum
+// an enumerator, and the enumerator's Next fetches nothing and says so.
+static void test_wmi() {
+    // {4590F811-1D3A-11D0-891F-00AA004B2E24}, {DC12A687-737F-11CF-884D-00AA004B2E24}
+    static const uint8_t clsid_locator[16] = {0x11, 0xf8, 0x90, 0x45, 0x3a, 0x1d, 0xd0, 0x11,
+                                              0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24};
+    static const uint8_t iid_locator[16] = {0x87, 0xa6, 0x12, 0xdc, 0x7f, 0x73, 0xcf, 0x11,
+                                            0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24};
+    const uint32_t clsid = sc(0x1d00), iid = sc(0x1d10), ppv = sc(0x1d20);
+    memcpy(g_mem + clsid, clsid_locator, 16);
+    memcpy(g_mem + iid, iid_locator, 16);
+    wr32(ppv, 0);
+    const uint32_t cocreate = tramp("ole32.dll", "CoCreateInstance");
+    CHECK(cocreate != 0);
+    CHECK_EQ(call_shim(cocreate, {clsid, 0, 1, iid, ppv}), S_OK);
+    const uint32_t locator = rd32(ppv);
+    CHECK(locator != 0);
+    if (!locator)
+        return;
+    // ConnectServer(ROOT\CIMV2, no user, password, locale, flags, authority or context)
+    const uint32_t services_out = sc(0x1d30);
+    wr32(services_out, 0);
+    CHECK_EQ(call_method(locator, 3, {sc(0x1d60), 0, 0, 0, 0, 0, 0, services_out}), S_OK);
+    call_method(locator, 2); // Release
+    const uint32_t services = rd32(services_out);
+    CHECK(services != 0);
+    if (!services)
+        return;
+    const uint32_t blanket = tramp("ole32.dll", "CoSetProxyBlanket");
+    // CoSetProxyBlanket is a plain stdcall function: eight arguments, no this.
+    CHECK_EQ(imports_argc(blanket), 8u);
+    CHECK_EQ(call_shim(blanket, {services, 10, 0, 0, 3, 3, 0, 0}), S_OK);
+    const uint32_t enum_out = sc(0x1d34), clone_out = sc(0x1d38), returned = sc(0x1d44);
+    wr32(enum_out, 0), wr32(clone_out, 0);
+    // CreateInstanceEnum(Win32_PNPEntity, no flags, no context): the call the
+    // sample makes, four arguments and this, at the slot wbemcli.h gives it.
+    const uint32_t services_vtbl = rd32(services + COM_OFF_vtbl);
+    CHECK_EQ(imports_argc(rd32(services_vtbl + 18 * 4)), 5u);
+    CHECK_EQ(call_method(services, 18, {sc(0x1d60), 0, 0, enum_out}), S_OK);
+    CHECK_EQ(call_method(services, 20, {sc(0x1d60), sc(0x1d60), 0, 0, enum_out}),
+             S_OK); // ExecQuery
+    const uint32_t enumerator = rd32(enum_out);
+    CHECK(enumerator != 0);
+    if (enumerator) {
+        wr32(returned, 0x1234);
+        CHECK_EQ(call_method(enumerator, 4, {0x2710, 20, sc(0x1d48), returned}), 1u); // Next
+        CHECK_EQ(rd32(returned), 0u);
+        CHECK_EQ(call_method(enumerator, 3), S_OK);              // Reset
+        CHECK_EQ(call_method(enumerator, 6, {0x2710, 1}), 1u);   // Skip
+        CHECK_EQ(call_method(enumerator, 7, {clone_out}), S_OK); // Clone
+        if (rd32(clone_out))
+            call_method(rd32(clone_out), 2);
+        call_method(enumerator, 2); // Release
+    }
+    call_method(services, 2); // Release
+}
+
 // ---------------------------------------------------------------------------
 // DirectShow multimedia streaming: the reading side of the API a game uses to
 // pull decoded audio out of a music file and feed its own DirectSound buffer.
@@ -12954,6 +13012,7 @@ int main() {
         {"GDI primary blit", test_gdi_primary_blit},
         {"CoCreateInstance DirectSound", test_cocreate_directsound},
         {"CoCreateInstance DirectSound 8", test_cocreate_directsound8},
+        {"WMI locator, services and an empty enumeration", test_wmi},
         {"DirectShow audio stream", test_dshow_audio_stream},
         {"DirectShow graph playback", test_dshow_graph_playback},
         {"palette versions", test_palette_versions},

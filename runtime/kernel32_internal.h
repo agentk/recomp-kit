@@ -6,6 +6,7 @@
 
 void kernel32_wide_register();
 void create_file_named(X86 *c, const std::string &name);
+uint32_t open_guest_file(const std::string &name, uint32_t access, uint32_t disp);
 void get_file_attributes_named(X86 *c, const std::string &name);
 void set_file_attributes_named(X86 *c, const std::string &name);
 void create_directory_named(X86 *c, const std::string &name);

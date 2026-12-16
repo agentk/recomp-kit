@@ -585,6 +585,7 @@ void dx_register_shims() {
     // Direct3D vtables by the time the guest uses it. Both run here, so any
     // order works; this one reads in the order the game exercises them.
     com_register_ole32();
+    wmi_register();
     ddraw_register();
     d3d_register();
     d3d11_register();

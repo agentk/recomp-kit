@@ -889,6 +889,27 @@ void a_RegEnumKeyExW(X86 *c) {
         wr64(arg(c, 7), 0);
     set_eax(c, hr);
 }
+// RegEnumKeyA(key, index, name, size): the same walk with a narrow name and
+// no class or time fields.
+void a_RegEnumKeyA(X86 *c) {
+    std::string path = key_path(arg(c, 0), "");
+    if (path.empty()) {
+        set_eax(c, 6);
+        return;
+    }
+    auto names = reg_children(path);
+    if (arg(c, 1) >= names.size()) {
+        set_eax(c, 259);
+        return;
+    }
+    const std::string &name = names[arg(c, 1)];
+    if (arg(c, 3) <= name.size()) {
+        set_eax(c, 234);
+        return;
+    }
+    gm_put_str(arg(c, 2), name.c_str(), arg(c, 3));
+    set_eax(c, 0);
+}
 void a_RegEnumValueW(X86 *c) {
     std::string path = key_path(arg(c, 0), "");
     if (path.empty()) {
@@ -1046,6 +1067,13 @@ void s_ShellExecuteA(X86 *c) {
     set_eax(c, 2); // ERROR_FILE_NOT_FOUND: the shell did not start anything
 }
 
+// (hInstance, lpszFile, nIconIndex). A file names a module whose icon the
+// shell would hand back; the runtime decodes no module resources, so a window
+// class that asks gets LoadIcon's placeholder and no file gets no icon.
+void s_ExtractIconW(X86 *c) {
+    set_eax(c, arg(c, 1) ? 0x00029001u : 0);
+}
+
 void o_CoInitialize(X86 *c) {
     set_eax(c, 0);
 } // S_OK
@@ -1064,6 +1092,48 @@ void o_CoTaskMemFree(X86 *c) {
 void o_IsEqualGUID(X86 *c) {
     uint32_t a = arg(c, 0), b = arg(c, 1);
     set_eax(c, a && b && gm_valid(a, 16) && gm_valid(b, 16) && !memcmp(g_mem + a, g_mem + b, 16));
+}
+// StringFromGUID2(rguid, lpsz, cchMax) answers the registry form of the GUID,
+// "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}", in UTF-16: Data1 to Data3
+// little-endian, Data4 a byte at a time. The return is the character count with
+// the terminator, 39, or 0 when the buffer holds fewer.
+void o_StringFromGUID2(X86 *c) {
+    const uint32_t guid = arg(c, 0), buf = arg(c, 1);
+    const int32_t cch = (int32_t)arg(c, 2);
+    if (!buf || cch < 39 || !gm_valid(guid, 16)) {
+        set_eax(c, 0);
+        return;
+    }
+    char text[39];
+    snprintf(text, sizeof text, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", rd32(guid),
+             rd16(guid + 4), rd16(guid + 6), rd8(guid + 8), rd8(guid + 9), rd8(guid + 10),
+             rd8(guid + 11), rd8(guid + 12), rd8(guid + 13), rd8(guid + 14), rd8(guid + 15));
+    gm_put_wstr(buf, text, 39);
+    set_eax(c, 39);
+}
+// CLSIDFromString(lpsz, clsid) is its inverse, and takes the same registry
+// form: S_OK, or CO_E_CLASSSTRING for anything else and nothing written.
+void o_CLSIDFromString(X86 *c) {
+    const uint32_t text = arg(c, 0), guid = arg(c, 1);
+    if (gm_valid(guid, 16))
+        memset(g_mem + guid, 0, 16);
+    unsigned parts[11];
+    const std::string narrow = gm_wstr(text, 40);
+    int got = narrow.size() == 38 && narrow.front() == '{' && narrow.back() == '}'
+                  ? sscanf(narrow.c_str() + 1, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &parts[0],
+                           &parts[1], &parts[2], &parts[3], &parts[4], &parts[5], &parts[6],
+                           &parts[7], &parts[8], &parts[9], &parts[10])
+                  : 0;
+    if (got != 11 || !gm_valid(guid, 16)) {
+        set_eax(c, 0x800401f3u);
+        return;
+    }
+    wr32(guid, parts[0]);
+    wr16(guid + 4, (uint16_t)parts[1]);
+    wr16(guid + 6, (uint16_t)parts[2]);
+    for (uint32_t i = 0; i < 8; i++)
+        wr8(guid + 8 + i, (uint8_t)parts[3 + i]);
+    set_eax(c, 0);
 }
 
 // PROPVARIANT is sixteen bytes on x86: a two-byte VARTYPE, six reserved, and
@@ -1148,6 +1218,41 @@ void w_gethostname(X86 *c) {
 void w_gethostbyname(X86 *c) {
     log_once("gethostbyname", "gethostbyname(\"%s\"): name resolution is not implemented",
              gm_str(arg(c, 0), 256).c_str());
+    set_eax(c, 0);
+}
+// The byte-order helpers are arithmetic, and inet_addr the one lookup that
+// needs no name server: a dotted IPv4 address, in network order, or
+// INADDR_NONE. The rest of the asynchronous lookups have no answer.
+uint32_t swap32(uint32_t v) {
+    return (v << 24) | ((v & 0xff00u) << 8) | ((v >> 8) & 0xff00u) | (v >> 24);
+}
+void w_htonl(X86 *c) {
+    set_eax(c, swap32(arg(c, 0)));
+}
+void w_htons(X86 *c) {
+    set_eax(c, ((arg(c, 0) & 0xffu) << 8) | ((arg(c, 0) >> 8) & 0xffu));
+}
+void w_inet_addr(X86 *c) {
+    unsigned a = 0, b = 0, d = 0, e = 0;
+    char tail = 0;
+    std::string text = gm_str(arg(c, 0), 64);
+    if (sscanf(text.c_str(), "%u.%u.%u.%u%c", &a, &b, &d, &e, &tail) != 4 || a > 255 || b > 255 ||
+        d > 255 || e > 255) {
+        set_eax(c, 0xffffffffu);
+        return;
+    }
+    set_eax(c, (a << 24) | (b << 16) | (d << 8) | e);
+}
+void w_WSAAsyncGetHostByName(X86 *c) {
+    log_once("WSAAsyncGetHostByName",
+             "WSAAsyncGetHostByName(\"%s\"): name resolution is not implemented",
+             gm_str(arg(c, 2), 256).c_str());
+    set_eax(c, 0);
+}
+void w_WSACancelAsyncRequest(X86 *c) {
+    set_eax(c, 0xffffffffu); // nothing was pending: SOCKET_ERROR
+}
+void w___WSAFDIsSet(X86 *c) {
     set_eax(c, 0);
 }
 // -------------------------------------------------------------------------
@@ -1793,6 +1898,35 @@ void m_mixerNoDriver(X86 *c) {
     set_eax(c, 6); // MMSYSERR_NODRIVER
 }
 
+// MSACM32.dll: the Audio Compression Manager. No codec is installed, so
+// every stream request fails with MMSYSERR_NOTSUPPORTED and a caller falls
+// back to its own decoders, which is what fmodex.dll does.
+void a_AcmUnavailable(X86 *c) {
+    set_eax(c, 8); // MMSYSERR_NOTSUPPORTED
+}
+
+// PSAPI.DLL. GetProcessMemoryInfo(handle, counters, size): the figures a game
+// reads to size a cache or print a memory line, in the shape of the
+// PROCESS_MEMORY_COUNTERS it passed; a working set of 128 MB, a third of
+// that in the page file, as much at peak. The extended record keeps whatever
+// the caller put in PrivateUsage.
+void p_GetProcessMemoryInfo(X86 *c) {
+    const uint32_t counters = arg(c, 1), size = arg(c, 2);
+    if (size < 40 || !counters || !gm_valid(counters, 40))
+        return;
+    wr32(counters + 0, size);         // cb
+    wr32(counters + 4, 0);            // PageFaultCount
+    wr32(counters + 8, 0x08000000u);  // PeakWorkingSetSize
+    wr32(counters + 12, 0x08000000u); // WorkingSetSize
+    wr32(counters + 16, 0x00200000u); // QuotaPeakPagedPoolUsage
+    wr32(counters + 20, 0x00200000u); // QuotaPagedPoolUsage
+    wr32(counters + 24, 0x00020000u); // QuotaPeakNonPagedPoolUsage
+    wr32(counters + 28, 0x00020000u); // QuotaNonPagedPoolUsage
+    wr32(counters + 32, 0x02800000u); // PagefileUsage
+    wr32(counters + 36, 0x02800000u); // PeakPagefileUsage
+    set_eax(c, 1);
+}
+
 // VERSION.dll: the executable's own version resource, read out of the mapped
 // image. A game that shows its version asks for its own module's
 // VS_VERSIONINFO, and comctl32.dll the version the manifest binds; any
@@ -2318,6 +2452,7 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegQueryValueExW", 6, a_RegQueryValueExW},
     {"ADVAPI32.dll", "RegSetValueExW", 6, a_RegSetValueExW},
     {"ADVAPI32.dll", "RegEnumKeyExW", 8, a_RegEnumKeyExW},
+    {"ADVAPI32.dll", "RegEnumKeyA", 4, a_RegEnumKeyA},
     {"ADVAPI32.dll", "RegEnumValueW", 8, a_RegEnumValueW},
     {"ADVAPI32.dll", "RegQueryInfoKeyW", 12, a_RegQueryInfoKeyW},
     {"ADVAPI32.dll", "RegDeleteKeyW", 2, a_RegDeleteKeyW},
@@ -2334,6 +2469,7 @@ const ImportShim g_misc_shims[] = {
     {"GDI32.dll", "GetSystemPaletteEntries", 4, g_GetSystemPaletteEntries},
     // SHELL32
     {"SHELL32.dll", "ShellExecuteA", 6, s_ShellExecuteA},
+    {"SHELL32.dll", "ExtractIconW", 3, s_ExtractIconW},
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPathA},
     // SHGetFolderPath moved to SHFOLDER.dll when it shipped; SHELL32 forwards
     // to it from Windows 2000 on, and games import either.
@@ -2349,6 +2485,8 @@ const ImportShim g_misc_shims[] = {
     {"ole32.dll", "CoTaskMemAlloc", 1, o_CoTaskMemAlloc},
     {"ole32.dll", "CoTaskMemFree", 1, o_CoTaskMemFree},
     {"ole32.dll", "IsEqualGUID", 2, o_IsEqualGUID},
+    {"ole32.dll", "StringFromGUID2", 3, o_StringFromGUID2},
+    {"ole32.dll", "CLSIDFromString", 2, o_CLSIDFromString},
     {"ole32.dll", "CoUninitialize", 0, o_CoUninitialize},
     {"ole32.dll", "PropVariantClear", 1, o_PropVariantClear},
     {"ole32.dll", "PropVariantCopy", 2, o_PropVariantCopy},
@@ -2373,6 +2511,12 @@ const ImportShim g_misc_shims[] = {
     {"WSOCK32.dll", "ord52", 1, w_gethostbyname},
     {"WSOCK32.dll", "inet_ntoa", 1, w_inet_ntoa},
     {"WSOCK32.dll", "ord11", 1, w_inet_ntoa},
+    {"WSOCK32.dll", "htonl", 1, w_htonl},
+    {"WSOCK32.dll", "htons", 1, w_htons},
+    {"WSOCK32.dll", "inet_addr", 1, w_inet_addr},
+    {"WSOCK32.dll", "WSAAsyncGetHostByName", 5, w_WSAAsyncGetHostByName},
+    {"WSOCK32.dll", "WSACancelAsyncRequest", 1, w_WSACancelAsyncRequest},
+    {"WSOCK32.dll", "__WSAFDIsSet", 2, w___WSAFDIsSet},
     // WINMM: implemented
     {"WINMM.dll", "timeGetTime", 0, m_timeGetTime},
     {"WINMM.dll", "timeGetDevCaps", 2, m_timeGetDevCaps},
@@ -2450,11 +2594,18 @@ const ImportShim g_misc_shims[] = {
     {"DINPUT8.dll", "DirectInput8Create", 5, nullptr},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     {"SHFOLDER.dll", "SHGetFolderPathW", 5, s_SHGetFolderPathW},
+    {"PSAPI.DLL", "GetProcessMemoryInfo", 3, p_GetProcessMemoryInfo},
+    {"MSACM32.dll", "acmStreamOpen", 8, a_AcmUnavailable},
+    {"MSACM32.dll", "acmStreamSize", 4, a_AcmUnavailable},
+    {"MSACM32.dll", "acmStreamPrepareHeader", 2, a_AcmUnavailable},
+    {"MSACM32.dll", "acmStreamUnprepareHeader", 2, a_AcmUnavailable},
+    {"MSACM32.dll", "acmStreamConvert", 2, a_AcmUnavailable},
+    {"MSACM32.dll", "acmFormatSuggest", 5, a_AcmUnavailable},
     {"DSOUND.dll", "ord6", 3, nullptr}, // DirectSoundCaptureCreate
     // Wave in and out: the audio task owns the behaviour; these keep the
     // stack balanced until it lands.
     {"WINMM.dll", "waveOutGetNumDevs", 0, nullptr},
-    {"WINMM.dll", "waveOutGetDevCapsA", 3, nullptr},
+    // waveOutGetDevCapsA/W: dx/waveout.cpp
     {"WINMM.dll", "waveOutOpen", 6, nullptr},
     {"WINMM.dll", "waveOutClose", 1, nullptr},
     {"WINMM.dll", "waveOutPrepareHeader", 3, nullptr},

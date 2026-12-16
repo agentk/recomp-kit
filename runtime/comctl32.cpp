@@ -620,6 +620,9 @@ const ImportShim shims[] = {
     {"COMCTL32.dll", "ImageList_Read", 1, fail},
     {"COMCTL32.dll", "ImageList_DrawIndirect", 1, fail},
     {"COMCTL32.dll", "ImageList_Write", 2, fail},
+    // InitCommonControlsEx. Its caller here passes nothing and drops the
+    // result; a count of one would pop an argument that was never pushed.
+    {"COMCTL32.dll", "ord17", 0, yes},
     {"COMCTL32.dll", "ImageList_DragLeave", 1, yes},
     {"COMCTL32.dll", "ImageList_DragShowNolock", 1, yes},
     {"COMCTL32.dll", "InitializeFlatSB", 1, yes},

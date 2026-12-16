@@ -495,6 +495,21 @@ static inline double sse_double(uint64_t bits) {
     memcpy(&value, &bits, 8);
     return value;
 }
+static inline uint64_t sse_double_bits(double value) {
+    uint64_t bits;
+    memcpy(&bits, &value, 8);
+    return bits;
+}
+/* The same for the packed double arithmetic. */
+static inline uint64_t sse_arithmetic_double_bits(double left, double right, double result) {
+    const uint64_t a = sse_double_bits(left), b = sse_double_bits(right);
+    const uint64_t bits = sse_double_bits(result);
+    if ((a & 0x7fffffffffffffffull) <= 0x7ff0000000000000ull &&
+        (b & 0x7fffffffffffffffull) <= 0x7ff0000000000000ull &&
+        (bits & 0x7fffffffffffffffull) > 0x7ff0000000000000ull)
+        return 0xfff8000000000000ull;
+    return bits;
+}
 static inline uint32_t sse_compare(double a, double b, uint32_t predicate) {
     const int unordered = a != a || b != b;
     int result;
@@ -750,6 +765,21 @@ static inline void recomp_return(X86 *c) {
     if ((c->eip >= GUEST_SHIM_BASE && c->eip < GUEST_SHIM_END) || recomp_index_of(c->eip) >= 0 ||
         recomp_module_lookup(c->eip) >= 0)
         recomp_call(c, c->eip);
+}
+
+/* The RET of a native replacement: a FN_<addr> defined in the header named by
+ * RECOMP_OVERRIDE_HEADER stands in for the whole guest function, so the
+ * return address its CALL pushed is its to take off, then `callee_pops` bytes
+ * of arguments for a RET n. The same code is right when the function was
+ * reached by a tail jump: the address on the stack is then the outer
+ * function's, which is the one to return to. Returning without this leaves
+ * the address on the stack and moves every saved register and local of the
+ * caller down one slot - a corruption the caller's own RET then hands on
+ * upward, since the host call graph, not the guest stack, carries control. */
+static inline void recomp_native_return(X86 *c, uint32_t callee_pops) {
+    c->eip = rd32(c->r[R_ESP]);
+    c->r[R_ESP] += 4u + callee_pops;
+    recomp_return(c);
 }
 
 /* --------------------------------------------------------------- flags */
@@ -2026,6 +2056,23 @@ static inline uint64_t mmx_por(uint64_t a, uint64_t b) {
 }
 static inline uint64_t mmx_pxor(uint64_t a, uint64_t b) {
     return a ^ b;
+}
+/* Signed 16-bit maximum and minimum, word for word. */
+static inline uint64_t mmx_pmaxsw(uint64_t a, uint64_t b) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < MMX_LANES(16); i++)
+        r = mmx_put(r, 16, i,
+                    (uint64_t)(mmx_slane(a, 16, i) > mmx_slane(b, 16, i) ? mmx_slane(a, 16, i)
+                                                                         : mmx_slane(b, 16, i)));
+    return r;
+}
+static inline uint64_t mmx_pminsw(uint64_t a, uint64_t b) {
+    uint64_t r = 0;
+    for (unsigned i = 0; i < MMX_LANES(16); i++)
+        r = mmx_put(r, 16, i,
+                    (uint64_t)(mmx_slane(a, 16, i) < mmx_slane(b, 16, i) ? mmx_slane(a, 16, i)
+                                                                         : mmx_slane(b, 16, i)));
+    return r;
 }
 /* Shifts take their count from all 64 bits of the source; a count past the
  * lane width clears the lane, or fills it with the sign for PSRA. */

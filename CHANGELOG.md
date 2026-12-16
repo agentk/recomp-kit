@@ -2,6 +2,89 @@
 
 ## Unreleased
 
+- Windows Management Instrumentation (`dx/wmi.cpp`): `CoCreateInstance` hands
+  out the WMI locator, `ConnectServer` its services, and `CreateInstanceEnum`
+  and `ExecQuery` an enumerator whose every `Next` answers with no row. That
+  is all the DirectInput enumeration callback of Microsoft's "XInput and
+  DirectInput" needs to decide that a pad is not an XInput device.
+  `CoSetProxyBlanket` pops its eight stdcall arguments; it popped nine and
+  skewed the caller's stack.
+- `BinkSetVolume(Bink, Track, Volume)`: the volume a stream plays at, from
+  its start, in Bink's linear units (25700 is full scale). With the FFmpeg
+  decoder it reaches the host's audio channel; a build without it answers 0.
+- `waveOutGetDevCapsA/W`: the one device takes every PCM format up to 96 kHz
+  in stereo. A driver that enumerates formats from these bits (fmodex.dll
+  does) read the caller's stack instead.
+- Imports by ordinal: `SysAllocString` (new; a null source answers null and
+  an empty one a zero-length string, as on Windows) also as OLEAUT32's
+  ordinal 2, `SysFreeString` as ordinal 6, XInput 1.3 and 1.4's
+  `XInputEnable`, `XInputGetState` and `XInputSetState` as ordinals 1 to 3,
+  and COMCTL32's ordinal 17, registered with no argument to pop because the
+  caller that imports it that way passes none.
+- The native file API, which a runtime DLL's CRT reaches its files through
+  when the DLL runs as a guest module: `NtCreateFile` (an NT path from the
+  root of the guest's drive, a name relative to a directory handle, and an
+  open by file ID answering that no such file exists, since the runtime has
+  no file index to reopen by), `NtQueryInformationFile` (standard
+  information, the file's name on its volume, its position),
+  `NtQueryDirectoryFile` (listings that keep their place between calls, a
+  file-name pattern, a single entry, `STATUS_NO_MORE_FILES`) and
+  `RtlNtStatusToDosError`. With them `RtlUnwind`, `LdrAddRefDll`,
+  `NtQuerySystemTime`, `RtlTimeToSecondsSince1970`, the `RtlBitMap` family
+  and Wine's `__wine_dbg_*` entry points: what Wine's `msvcrt.dll` imports.
+- New kernel32, advapi32, shell32, WSOCK32, PSAPI and MSACM32 shims:
+  `GetFileInformationByHandle` (times and size for a file, the directory
+  attribute for a folder; the file index and volume serial stay 0),
+  `GetWindowsDirectoryA`, `SetCurrentDirectoryA/W`, `lstrcmpiA`,
+  `MoveFileW`/`MoveFileExW`, `OpenEventA`, `DeviceIoControl`,
+  `SetThreadExecutionState`, `IsProcessorFeaturePresent` (what CPUID answers
+  here, and fast fail off), `DisableThreadLibraryCalls`, `IsBadStringPtrA/W`,
+  `InitializeCriticalSectionEx`, `GetFileSizeEx`, `LockFile`/`UnlockFile`,
+  `HeapCompact`, `HeapWalk`, `ExpandEnvironmentStringsA`, the locale-by-name
+  functions over the one locale the runtime has, and the console functions
+  (the guest has no console: each call fails and reports nothing read or
+  written); `RegEnumKeyA`, `ExtractIconW`, `StringFromGUID2` and
+  `CLSIDFromString`; `GetProcessMemoryInfo`; the Audio Compression Manager,
+  whose every request answers `MMSYSERR_NOTSUPPORTED` so a caller falls back
+  to its own decoders; and WSOCK32's `htonl`, `htons`, `inet_addr`,
+  `WSAAsyncGetHostByName`, `WSACancelAsyncRequest` and `__WSAFDIsSet`.
+  `GetTempFileName`, `CreatePipe`, `CreateProcessW`, `GetExitCodeProcess`,
+  `FormatMessageA` and the delay-load helpers answer that they are not
+  available.
+- `RECOMP_TRACE_FN=<hex address>[,...]` logs a line when each listed guest
+  function is entered and one when it returns, with ESP and the registers
+  its arguments arrive in. It is installed through the hook table every call
+  site already consults, so functions not listed cost nothing; a mod hook on
+  a traced function replaces the trace. A fail-fast at log level 2 now also
+  dumps the stack it stopped on: the EBP chain, the registers, what ESI, EDI
+  and EBX point at, the words above ESP with what each points at (a return
+  address, a narrow or wide string - the CRT's parameter-validation literals
+  are wide), and the return addresses above that window.
+- `recomp_native_return(c, callee_pops)` (runtime/x86.h): the RET of a
+  native replacement defined in an overrides header. A plain return there
+  leaves the pushed return address on the stack and moves the caller's saved
+  registers and locals down one slot.
+- An auxiliary module is found by its SHA-256: beside the executable first,
+  then under the game directory at its configured relative path, then at the
+  configured path itself, and the first candidate that is the file
+  `game.toml` names is used. A developer layout can keep a different file of
+  that name beside the executable (a game ships a DLL packed and the
+  configured one is its unpacked form).
+- SteamWorks stub: `SteamAPI_RestartAppIfNecessary`, the two callback
+  registrations and the two call-result registrations are cdecl, as the `add
+  esp` their callers execute shows. The argument counts they were registered
+  with popped what the callers clean themselves.
+- translate.py: an instruction's decode is asked for once per address.
+  Discovery asked once per dword that named an address inside a function,
+  and `d3dcompiler_43.dll` took 37 minutes to translate instead of eight. A
+  pointer into a run of narrow ASCII text is no longer recovered as code: `d3dcompiler_43.dll` keeps its keyword tables in `.text`, and a
+  pointer into one decoded as thousands of instructions.
+- translate.py: SSE2 integer forms on XMM registers (the MMX shifts and
+  binary operations, `PEXTRW`, `PINSRW`, `PMOVMSKB`), `ADDPD`, `SUBPD`,
+  `MULPD`, `DIVPD`, `CVTPS2PD`, `CVTPD2PS`, `CVTDQ2PD`, `PMAXSW`, `PMINSW`,
+  `XLATB` (Ghidra's spelling of the operand-less `XLAT`) and `FEMMS`. A
+  packed double operation on operands that are not NaN whose result is
+  answers the x86 default QNaN rather than the host's.
 - A light SteamWorks stub (`steam_api.dll`): `SteamAPI_Init` reports an
   initialized offline session, `SteamAPI_RestartAppIfNecessary` asks the game
   to continue without Steam, and the callback, call-result and flat-interface

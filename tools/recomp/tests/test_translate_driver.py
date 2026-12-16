@@ -129,6 +129,37 @@ def test_pointer_callback_keeps_branch_past_early_return(tmp_path,monkeypatch,po
     assert "recomp_unknown_call(c, 0x%xu)" % callback not in text
 
 
+def test_a_pointer_to_narrow_text_inside_text_is_not_an_entry(tmp_path,monkeypatch):
+    """Keyword tables live in .text in d3dcompiler_43.dll. A pointer to one
+    names text that even decodes as ordinary instructions, here pushes and
+    pops, so only the literal test keeps it from being recovered as a
+    function - and from being walked first, which is what took an hour."""
+    import struct
+    entry, string, slot = 0x601000,0x601100,0x601800
+    image = synthetic_image({entry:b"\xc3",string:b"UPXYUPXY\0\0\xc3",slot:struct.pack("<I",string)},
+                            base=0x600000)
+    image.relocated_pointers = lambda: {string:slot}
+    text = translate_entry_fixture(tmp_path,monkeypatch,image,{entry:b"\xc3"})
+    assert "void fn_%08x(" % string not in text
+
+
+def test_an_address_decodes_once_and_its_instructions_are_not_shared():
+    """Discovery asks for the same code once per pointer that names an
+    address inside it (d3dcompiler_43.dll: 37 minutes of decoding, 8 with)."""
+    entry = 0x401000
+    img = synthetic_image({entry:b"\x55\x8b\xec\x8b\x45\x08\xc3"})
+    first = img.recover(entry, set())
+    assert [i.mnem for i in first] == ["PUSH","MOV","MOV","RET"]
+    assert len(img._decoded) == 4
+    pristine = [list(i.ops) for i in first]
+    first[1].ops.append("patched by a caller")
+    assert [i.ops for i in img.recover(entry, set())] == pristine
+    assert img.decode(entry)[3] is not img.decode(entry)[3]
+    assert img.decode(0x403000) is None and len(img._decoded) == 4
+    assert img.insn_end(entry, "PUSH EBP") == entry + 1 and len(img._ends) == 1
+    assert img.insn_end(entry, "PUSH EBP") == entry + 1 and len(img._ends) == 1
+
+
 def _walker_image(slots):
     """A __initterm-shaped walker, a caller naming a range, and that range."""
     import struct

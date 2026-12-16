@@ -303,6 +303,19 @@ uint32_t variant_copy(uint32_t dst, uint32_t src, bool indirect, unsigned depth)
 void o_SysAllocStringLen(X86 *c) {
     set_eax(c, bstr_alloc(arg(c, 0), arg(c, 1)));
 }
+void o_SysAllocString(X86 *c) {
+    // A terminated string, so its length is the first NUL unit's index. A
+    // null source answers null; an empty one, a zero-length string.
+    const uint32_t source = arg(c, 0);
+    if (!source) {
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t units = 0;
+    while (units < (GUEST_SIZE - source) / 2 && rd16(source + 2 * units))
+        ++units;
+    set_eax(c, bstr_alloc(source, units));
+}
 void o_SysFreeString(X86 *c) {
     bstr_free(arg(c, 0));
     set_eax(c, 0);
@@ -555,12 +568,27 @@ void o_GetErrorInfo(X86 *c) {
 }
 const ImportShim shims[] = {
 #define O(name, n) {"OLEAUT32.dll", #name, n, o_##name}
-    O(VariantInit, 1),           O(VariantClear, 1),        O(VariantCopy, 2),
-    O(VariantCopyInd, 2),        O(VariantChangeType, 4),   O(SysAllocStringLen, 2),
-    O(SysReAllocStringLen, 3),   O(SysFreeString, 1),       O(SafeArrayCreate, 3),
-    O(SafeArrayGetLBound, 3),    O(SafeArrayGetUBound, 3),  O(SafeArrayGetElement, 3),
-    O(SafeArrayPutElement, 3),   O(SafeArrayPtrOfIndex, 3), O(SafeArrayAccessData, 2),
-    O(SafeArrayUnaccessData, 1), O(GetErrorInfo, 2)
+    O(VariantInit, 1),
+    O(VariantClear, 1),
+    O(VariantCopy, 2),
+    O(VariantCopyInd, 2),
+    O(VariantChangeType, 4),
+    O(SysAllocString, 1),
+    O(SysAllocStringLen, 2),
+    O(SysReAllocStringLen, 3),
+    O(SysFreeString, 1),
+    O(SafeArrayCreate, 3),
+    O(SafeArrayGetLBound, 3),
+    O(SafeArrayGetUBound, 3),
+    O(SafeArrayGetElement, 3),
+    O(SafeArrayPutElement, 3),
+    O(SafeArrayPtrOfIndex, 3),
+    O(SafeArrayAccessData, 2),
+    O(SafeArrayUnaccessData, 1),
+    O(GetErrorInfo, 2),
+    // The ordinals a program may import instead of the names.
+    {"OLEAUT32.dll", "ord2", 1, o_SysAllocString},
+    {"OLEAUT32.dll", "ord6", 1, o_SysFreeString},
 #undef O
 };
 } // namespace

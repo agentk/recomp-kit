@@ -107,6 +107,15 @@ void write_record(uint32_t rec, const Record &p) {
 }
 
 #ifdef RECOMP_HAVE_FFMPEG
+// BinkSetVolume's linear units in the host's: BINKVOLUME(100) is the full
+// scale, and silence is the bottom of the host's range.
+int32_t bink_volume_db(int32_t volume) {
+    if (volume <= 0)
+        return -10000;
+    const double linear = std::min(volume, 25700) / 25700.0;
+    return std::max(-10000, (int32_t)std::lround(2000.0 * std::log10(linear)));
+}
+
 bool decoder_error(const char *operation, int code) {
     char detail[AV_ERROR_MAX_STRING_SIZE], message[512];
     av_strerror(code, detail, sizeof detail);
@@ -130,6 +139,7 @@ struct BinkPlayer : Record {
     size_t pending_pos = 0;
     int video_index = -1, audio_index = -1;
     int32_t channel = -1;
+    int32_t volume = 25700; // Bink's linear units: BINKVOLUME(100) is full scale
     AVRational fps{};
     uint32_t paused_at = 0;
     bool eof = false, flushed = false, failed = false;
@@ -529,6 +539,7 @@ void service_audio(uint32_t rec, BinkPlayer &p) {
                 play.sample_rate = p.audio->sample_rate;
                 play.channels = p.audio->ch_layout.nb_channels;
                 play.bits = 16;
+                play.volume = bink_volume_db(p.volume);
                 host_audio_play(&play);
                 p.audio_started = host_audio_stream(p.channel) >= 0;
             }
@@ -689,6 +700,21 @@ void BinkPause(X86 *c) {
         write_frame_count(arg(c, 0), *p);
     }
     set_eax(c, 0);
+}
+
+// BinkSetVolume(Bink, Track, Volume). One track plays, so the track is
+// whichever is asked for; the volume holds for the stream from its start.
+void BinkSetVolume(X86 *c) {
+    BinkPlayer *p = player_for(arg(c, 0));
+    const int32_t volume = (int32_t)arg(c, 2);
+    if (!p || volume < 0) {
+        set_eax(c, 0);
+        return;
+    }
+    p->volume = volume;
+    if (p->audio_started)
+        host_audio_set_volume(p->channel, bink_volume_db(volume));
+    set_eax(c, 1);
 }
 
 // The guest copies frame N after NextFrame changes the counter to N+1.
@@ -872,6 +898,9 @@ void BinkGetRects(X86 *c) {
 void BinkPause(X86 *c) {
     ret0(c);
 }
+void BinkSetVolume(X86 *c) {
+    ret0(c);
+}
 void BinkWait(X86 *c) {
     ret0(c);
 }
@@ -1043,6 +1072,7 @@ const ImportShim g_video_shims[] = {
     BINK(OpenDirectSound, 4, ret1),
     BINK(GetRects, 8, BinkGetRects),
     BINK(Pause, 8, BinkPause),
+    BINK(SetVolume, 12, BinkSetVolume),
     BINK(Open, 8, BinkOpen),
     BINK(OpenMiles, 4, ret0),
     BINK(SetSoundSystem, 8, ret1),

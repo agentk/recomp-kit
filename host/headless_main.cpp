@@ -24,10 +24,10 @@
 //   3. The run report, printed on every path a run can end on.
 //
 // Environment:
-//   RECOMP_MAX_FRAMES=N     stop after N presented frames (default 200)
+//   RECOMP_MAX_FRAMES=N     stop after N presented frames (default 500)
 //   RECOMP_MAX_SECONDS=S    stop after S wall-clock seconds (default 180)
 //   RECOMP_FRAMES=DIR       frame directory (default build/recomp/frames)
-//   RECOMP_FRAME_EVERY=N    write every Nth frame (default 1; 0 writes none)
+//   RECOMP_FRAME_EVERY=N    write every Nth frame (default 10; 0 writes none)
 // Static GDI windows refresh at the offscreen display's 60 Hz rate. Each
 // refresh is a present and advances RECOMP_PIN_CLOCK just like DirectDraw.
 //   RECOMP_EXE=PATH         image to load (default the loader's)

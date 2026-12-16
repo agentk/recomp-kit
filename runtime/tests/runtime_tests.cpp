@@ -1345,6 +1345,20 @@ static void test_files(X86 *c) {
     check(size == (uint32_t)st.size, "GetFileSize reports %u, host file is %lld", size,
           (long long)st.size);
 
+    // (hFile, lpFileInformation): the size in its two dwords, one link, the
+    // archive attribute; the file index and volume serial stay zero.
+    uint32_t info = scratch_block(52);
+    memset(g_mem + info, 0xa5, 52);
+    check(call_import(c, "KERNEL32.dll", "GetFileInformationByHandle", {h, info}) == 1 &&
+              rd32(info + 32) == (uint32_t)(st.size >> 32) &&
+              rd32(info + 36) == (uint32_t)st.size && rd32(info + 40) == 1 && rd32(info) == 0x20 &&
+              rd32(info + 44) == 0 && rd32(info + 48) == 0,
+          "GetFileInformationByHandle: size, one link, archive attribute, no index");
+    check(call_import(c, "KERNEL32.dll", "GetFileInformationByHandle", {0x7fff0000u, info}) == 0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 6,
+          "GetFileInformationByHandle of a handle that is not open fails with "
+          "ERROR_INVALID_HANDLE");
+
     uint32_t buf = scratch_block(256), read_count = scratch_block(4);
     check(call_import(c, "KERNEL32.dll", "ReadFile", {h, buf, 64, read_count, 0}) == 1,
           "ReadFile of 64 bytes succeeded");
@@ -1431,6 +1445,285 @@ static void test_files(X86 *c) {
           RECOMP_GUEST_ROOT "\\" RECOMP_EXECUTABLE);
     if (ah != 0xffffffffu)
         call_import(c, "KERNEL32.dll", "CloseHandle", {ah});
+}
+
+// ---------------------------------------------------------------------------
+// The native file API, as the "fileextd" helpers reach it
+// ---------------------------------------------------------------------------
+// A UNICODE_STRING for a path: Length and MaximumLength in bytes, the buffer
+// terminated, as RtlInitUnicodeString leaves it.
+static uint32_t put_unistring(const std::string &utf8) {
+    std::vector<uint16_t> units;
+    for (size_t i = 0; i < utf8.size();) {
+        const unsigned char b = (unsigned char)utf8[i];
+        uint32_t u, need;
+        if (b < 0x80)
+            u = b, need = 0;
+        else if (b < 0xe0)
+            u = b & 0x1f, need = 1;
+        else if (b < 0xf0)
+            u = b & 0x0f, need = 2;
+        else
+            u = b & 0x07, need = 3;
+        ++i;
+        for (; need && i < utf8.size(); --need, ++i)
+            u = (u << 6) | ((unsigned char)utf8[i] & 0x3f);
+        units.push_back((uint16_t)u); // these names are all in the BMP
+    }
+    const uint32_t buf = scratch_block(2u * (uint32_t)units.size() + 2);
+    for (size_t i = 0; i < units.size(); ++i)
+        wr16(buf + 2u * (uint32_t)i, units[i]);
+    const uint32_t us = scratch_block(8);
+    wr16(us, (uint16_t)(2u * units.size()));
+    wr16(us + 2, (uint16_t)(2u * units.size() + 2));
+    wr32(us + 4, buf);
+    return us;
+}
+
+// OBJECT_ATTRIBUTES naming an object under a root directory handle (0 for
+// none), case-insensitively, as OpenFileById and the CRT build it.
+static uint32_t put_object_attributes(uint32_t root, uint32_t name) {
+    const uint32_t oa = scratch_block(24);
+    wr32(oa, 24), wr32(oa + 4, root), wr32(oa + 8, name), wr32(oa + 12, 0x40);
+    return oa;
+}
+
+// Counted UTF-16 inside a structure, copied out as UTF-8.
+static std::string counted_utf16(uint32_t at, uint32_t bytes) {
+    const uint32_t copy = scratch_block(bytes + 2);
+    memcpy(g_mem + copy, g_mem + at, bytes);
+    return gm_wstr(copy, bytes / 2 + 1);
+}
+
+// The host may spell a name in any case; compare names the way the guest does.
+static std::string lower_ascii(std::string s) {
+    for (char &ch : s)
+        ch = (char)std::tolower((unsigned char)ch);
+    return s;
+}
+
+static void test_native_file_api(X86 *c) {
+    section("native file API");
+    const std::string exe_path = RECOMP_GUEST_ROOT "\\" RECOMP_EXECUTABLE;
+    const uint32_t handle = scratch_block(4), iosb = scratch_block(8);
+    const uint32_t read = 0x80020089u; // SYNCHRONIZE, read data, EA and attributes
+    uint32_t status =
+        call_import(c, "ntdll.dll", "NtCreateFile",
+                    {handle, read, put_object_attributes(0, put_unistring("\\??\\" + exe_path)),
+                     iosb, 0, 0, 7, 3 /* FILE_OPEN */, 0x2020, 0, 0});
+    const uint32_t h = rd32(handle);
+    check(status == 0 && h != 0 && rd32(iosb) == 0 && rd32(iosb + 4) == 1,
+          "NtCreateFile opens \\??\\%s: handle %08x, FILE_OPENED, status %08x", exe_path.c_str(), h,
+          status);
+    if (status != 0)
+        return;
+
+    OsStat st{};
+    os_stat(RECOMP_DEVELOPER_EXE, &st);
+    uint32_t info = scratch_block(0x18);
+    status = call_import(c, "ntdll.dll", "NtQueryInformationFile", {h, iosb, info, 0x18, 5});
+    check(status == 0 && rd64(info + 8) == (uint64_t)st.size && g_mem[info + 16] == 1 &&
+              g_mem[info + 18] == 0 && rd32(iosb + 4) == 0x18,
+          "FileStandardInformation: %llu bytes, one link, a file",
+          (unsigned long long)rd64(info + 8));
+
+    info = scratch_block(0x400);
+    status = call_import(c, "ntdll.dll", "NtQueryInformationFile", {h, iosb, info, 0x400, 9});
+    const std::string name = counted_utf16(info + 4, rd32(info));
+    check(status == 0 && name == exe_path.substr(2) && rd32(iosb + 4) == 4 + rd32(info),
+          "FileNameInformation: \"%s\", the drive left off", name.c_str());
+
+    info = scratch_block(8);
+    check(call_import(c, "ntdll.dll", "NtQueryInformationFile", {h, iosb, info, 8, 14}) == 0 &&
+              rd64(info) == 0,
+          "FilePositionInformation starts at 0");
+    const uint32_t buf = scratch_block(64), count = scratch_block(4);
+    call_import(c, "KERNEL32.dll", "ReadFile", {h, buf, 64, count, 0});
+    check(call_import(c, "ntdll.dll", "NtQueryInformationFile", {h, iosb, info, 8, 14}) == 0 &&
+              rd64(info) == 64,
+          "and follows ReadFile on the same handle: 64");
+
+    info = scratch_block(0x10);
+    status = call_import(c, "ntdll.dll", "NtQueryInformationFile", {h, iosb, info, 0x10, 9});
+    check(status == 0x80000005u && rd32(iosb + 4) == 0x10 &&
+              rd32(info) == 2u * (uint32_t)name.size() &&
+              counted_utf16(info + 4, 0xc) == exe_path.substr(2, 6),
+          "a buffer too small for the name: the start of it, STATUS_BUFFER_OVERFLOW");
+
+    info = scratch_block(0x18);
+    check(call_import(c, "ntdll.dll", "NtQueryInformationFile", {h, iosb, info, 0x18, 99}) ==
+                  0xc0000003u &&
+              rd32(iosb) == 0xc0000003u && rd32(iosb + 4) == 0,
+          "a class that is not answered is STATUS_INVALID_INFO_CLASS, in the status block too");
+    check(call_import(c, "ntdll.dll", "NtQueryInformationFile",
+                      {0x7fff0000u, iosb, info, 0x18, 5}) == 0xc0000008u,
+          "a handle that is not open is STATUS_INVALID_HANDLE");
+    check(call_import(c, "ntdll.dll", "NtQueryInformationFile", {h, iosb, info, 8, 5}) ==
+              0xc0000004u,
+          "a record that will not fit is STATUS_INFO_LENGTH_MISMATCH");
+
+    // The statuses as Win32 errors, which is how BaseSetLastNTError sets them.
+    const struct {
+        uint32_t status, error;
+    } mapped[] = {
+        {0, 0},
+        {0xc000000fu, 2},
+        {0xc0000034u, 2},
+        {0xc000003au, 3},
+        {0xc0000022u, 5},
+        {0xc0000008u, 6},
+        {0xc0000043u, 32},
+        {0xc000000du, 87},
+        {0xc0000004u, 87},
+        {0xc0000003u, 124},
+        {0xc0000023u, 122},
+        {0xc0000002u, 120},
+        {0xc0000001u, 31},
+        {0xc0000005u, 998},
+        {0x80000006u, 18},
+        {0x80000005u, 234},
+        {0xc0de0000u, 317},
+    };
+    std::string wrong;
+    for (const auto &m : mapped) {
+        const uint32_t error = call_import(c, "ntdll.dll", "RtlNtStatusToDosError", {m.status});
+        if (error != m.error) {
+            char one[40];
+            snprintf(one, sizeof one, " %08x->%u", m.status, error);
+            wrong += one;
+        }
+    }
+    check(wrong.empty(), "RtlNtStatusToDosError maps %zu statuses to their Win32 errors%s",
+          sizeof mapped / sizeof mapped[0], wrong.c_str());
+
+    call_import(c, "KERNEL32.dll", "CloseHandle", {h});
+
+#ifndef _WIN32
+    // A directory handle, and the names under it. Only a POSIX host opens a
+    // directory as a file descriptor.
+    const uint32_t dirp = scratch_block(4);
+    status = call_import(
+        c, "ntdll.dll", "NtCreateFile",
+        {dirp, read,
+         put_object_attributes(0, put_unistring("\\??\\" + std::string(RECOMP_GUEST_ROOT))), iosb,
+         0, 0, 7, 3, 0x2021 /* and FILE_DIRECTORY_FILE */, 0, 0});
+    const uint32_t dir = rd32(dirp);
+    check(status == 0 && dir != 0 && rd32(iosb + 4) == 1,
+          "NtCreateFile opens the guest root as a directory: handle %08x, status %08x", dir,
+          status);
+    if (status != 0)
+        return;
+    info = scratch_block(0x18);
+    check(call_import(c, "ntdll.dll", "NtQueryInformationFile", {dir, iosb, info, 0x18, 5}) == 0 &&
+              g_mem[info + 18] == 1 && rd64(info + 8) == 0,
+          "its standard information says directory, with no size");
+
+    const uint32_t relp = scratch_block(4);
+    status = call_import(c, "ntdll.dll", "NtCreateFile",
+                         {relp, read, put_object_attributes(dir, put_unistring(RECOMP_EXECUTABLE)),
+                          iosb, 0, 0, 7, 3, 0x2020, 0, 0});
+    const uint32_t rel = rd32(relp);
+    info = scratch_block(0x400);
+    check(status == 0 && rel != 0 &&
+              call_import(c, "ntdll.dll", "NtQueryInformationFile", {rel, iosb, info, 0x400, 9}) ==
+                  0 &&
+              counted_utf16(info + 4, rd32(info)) == exe_path.substr(2),
+          "a name under that handle opens the same file, by the same name");
+    call_import(c, "KERNEL32.dll", "CloseHandle", {rel});
+
+    // An open by file ID: MaximumLength equals Length for the raw ID bytes.
+    const uint32_t id = scratch_block(16), id_us = scratch_block(8);
+    wr64(id, 0x0123456789abcdefull);
+    wr16(id_us, 8), wr16(id_us + 2, 8), wr32(id_us + 4, id);
+    check(call_import(c, "ntdll.dll", "NtCreateFile",
+                      {relp, read, put_object_attributes(dir, id_us), iosb, 0, 0, 7, 3, 0x2020, 0,
+                       0}) == 0xc000000fu &&
+              rd32(iosb) == 0xc000000fu && rd32(iosb + 4) == 4,
+          "an open by file ID finds no such file: FILE_DOES_NOT_EXIST in the status block");
+    wr16(id_us, 16), wr16(id_us + 2, 16);
+    check(call_import(c, "ntdll.dll", "NtCreateFile",
+                      {relp, read, put_object_attributes(dir, id_us), iosb, 0, 0, 7, 3, 0x2020, 0,
+                       0}) == 0xc000000du,
+          "an open by object ID is STATUS_INVALID_PARAMETER");
+
+    // FileIdBothDirectoryInformation: FileNameLength at 64, FileId at 94,
+    // FileName at 102, each entry eight-byte aligned and the last one marked 0.
+    info = scratch_block(0x800);
+    status = call_import(c, "ntdll.dll", "NtQueryDirectoryFile",
+                         {dir, 0, 0, 0, iosb, info, 0x800, 37, 0, 0, 1 /* RestartScan */});
+    uint32_t at = info, seen = 0;
+    bool chain = true, found = false;
+    const std::string want = lower_ascii(RECOMP_EXECUTABLE);
+    for (;;) {
+        const uint32_t next = rd32(at), name_bytes = rd32(at + 64);
+        if (lower_ascii(counted_utf16(at + 102, name_bytes)) == want)
+            found = true;
+        chain = chain && name_bytes % 2 == 0 && rd64(at + 94) == 0 &&
+                (next == 0 || (next % 8 == 0 && next >= 0x66u + name_bytes));
+        ++seen;
+        if (!next)
+            break;
+        at += next;
+    }
+    check(status == 0 && seen > 0 && found && chain && rd32(iosb + 4) > 0 &&
+              at + ((0x66u + rd32(at + 64) + 7u) & ~7u) == info + rd32(iosb + 4),
+          "NtQueryDirectoryFile lists %u entries, %s among them, chained and aligned", seen,
+          RECOMP_EXECUTABLE);
+    uint32_t more = 0;
+    for (; more < 1000; ++more) {
+        status = call_import(c, "ntdll.dll", "NtQueryDirectoryFile",
+                             {dir, 0, 0, 0, iosb, info, 0x800, 37, 0, 0, 0});
+        if (status != 0)
+            break;
+    }
+    check(status == 0x80000006u && rd32(iosb) == status && rd32(iosb + 4) == 0,
+          "the listing goes on where it stopped and ends with STATUS_NO_MORE_FILES after %u more "
+          "calls",
+          more);
+    check(call_import(c, "ntdll.dll", "NtQueryDirectoryFile",
+                      {dir, 0, 0, 0, iosb, info, 0x800, 37, 1, 0, 1}) == 0 &&
+              rd32(info) == 0,
+          "ReturnSingleEntry writes one entry, the last in its buffer");
+    status =
+        call_import(c, "ntdll.dll", "NtQueryDirectoryFile",
+                    {dir, 0, 0, 0, iosb, info, 0x800, 37, 0, put_unistring(RECOMP_EXECUTABLE), 1});
+    check(status == 0 && rd32(info) == 0 &&
+              lower_ascii(counted_utf16(info + 102, rd32(info + 64))) == want,
+          "a FileName pattern leaves only that entry");
+    check(call_import(c, "ntdll.dll", "NtQueryDirectoryFile",
+                      {dir, 0, 0, 0, iosb, info, 0x40, 37, 0, 0, 1}) == 0xc0000023u &&
+              rd32(iosb + 4) == 0,
+          "a buffer no entry fits in is STATUS_BUFFER_TOO_SMALL");
+    check(call_import(c, "ntdll.dll", "NtQueryDirectoryFile",
+                      {dir, 0, 0, 0, iosb, info, 0x800, 12, 0, 0, 1}) == 0xc0000003u,
+          "a directory class that is not answered is STATUS_INVALID_INFO_CLASS");
+    for (const uint32_t cls : {1u, 35u}) {
+        const uint32_t name_at = cls == 1 ? 0x40 : 0x4c, length_at = cls == 1 ? 60 : 64;
+        status = call_import(c, "ntdll.dll", "NtQueryDirectoryFile",
+                             {dir, 0, 0, 0, iosb, info, 0x800, cls, 1, 0, 1});
+        check(status == 0 && counted_utf16(info + name_at, rd32(info + length_at)).size() > 0,
+              "class %u lays its name out at %u", cls, name_at);
+    }
+    call_import(c, "KERNEL32.dll", "CloseHandle", {dir});
+#endif
+}
+
+// SysAllocString, by name and by the ordinal a program may import it under.
+static void test_sys_alloc_string(X86 *c) {
+    section("OLE Automation ordinals");
+    const uint32_t source = scratch_block(24);
+    wr16(source, 'r'), wr16(source + 2, 'o'), wr16(source + 4, 'o'), wr16(source + 6, 't'),
+        wr16(source + 8, 0);
+    const uint32_t named = call_import(c, "OLEAUT32.dll", "SysAllocString", {source});
+    const uint32_t ordinal = call_import(c, "OLEAUT32.dll", "ord2", {source});
+    check(named && rd32(named - 4) == 8 && rd16(named + 6) == 't' && rd16(named + 8) == 0 &&
+              ordinal && rd32(ordinal - 4) == 8 && gm_wstr(ordinal, 8) == "root",
+          "SysAllocString copies a terminated string and counts its length: by name %08x, by "
+          "ordinal %08x",
+          named, ordinal);
+    check(call_import(c, "OLEAUT32.dll", "SysAllocString", {0}) == 0, "of a null string: null");
+    call_import(c, "OLEAUT32.dll", "ord6", {named});
+    call_import(c, "OLEAUT32.dll", "SysFreeString", {ordinal});
 }
 
 // The imports a Visual C++ 6 CRT's start-up and a windowed game's first
@@ -1835,6 +2128,19 @@ static void test_misc_shims(X86 *c) {
               rd32(osvi + 16) == RECOMP_WINDOWS_PLATFORM,
           "GetVersionExA reports the configured Windows version");
     check(call_import(c, "KERNEL32.dll", "GetProcessHeap", {}) != 0, "GetProcessHeap");
+    // Each call hands back the state the previous one set; one without
+    // ES_CONTINUOUS resets the idle timer and changes nothing.
+    check(call_import(c, "KERNEL32.dll", "SetThreadExecutionState", {0x80000002u}) == 0x80000000u &&
+              call_import(c, "KERNEL32.dll", "SetThreadExecutionState", {2u}) == 0x80000002u &&
+              call_import(c, "KERNEL32.dll", "SetThreadExecutionState", {0x80000000u}) ==
+                  0x80000002u,
+          "SetThreadExecutionState returns the previous state");
+    uint32_t pmc = scratch_block(44);
+    memset(g_mem + pmc, 0xa5, 44);
+    check(call_import(c, "PSAPI.DLL", "GetProcessMemoryInfo", {0xffffffffu, pmc, 44}) == 1 &&
+              rd32(pmc) == 44 && rd32(pmc + 12) == 0x08000000u && rd32(pmc + 32) == 0x02800000u &&
+              rd32(pmc + 40) == 0xa5a5a5a5,
+          "GetProcessMemoryInfo fills the counters and leaves the extended field");
     uint32_t sysinfo = scratch_block(80);
     memset(g_mem + sysinfo, 0xa5, 80);
     call_import(c, "KERNEL32.dll", "GetSystemInfo", {sysinfo});
@@ -1849,6 +2155,27 @@ static void test_misc_shims(X86 *c) {
 
     uint32_t s1 = put_str("RuntimeX");
     check(call_import(c, "KERNEL32.dll", "lstrlenA", {s1}) == 8, "lstrlenA");
+    int32_t order = (int32_t)call_import(c, "KERNEL32.dll", "lstrcmpiA", {s1, put_str("runtimeX")});
+    check(order == 0, "lstrcmpiA ignores case (%d)", order);
+    order = (int32_t)call_import(c, "KERNEL32.dll", "lstrcmpiA", {put_str("a"), s1});
+    check(order == -1, "lstrcmpiA reports the order as -1 (%d)", order);
+    uint32_t dir = scratch_block(64);
+    check(call_import(c, "KERNEL32.dll", "GetWindowsDirectoryA", {dir, 64}) == 10 &&
+              gm_str(dir) == "C:\\Windows" &&
+              call_import(c, "KERNEL32.dll", "GetWindowsDirectoryA", {dir, 10}) == 11,
+          "GetWindowsDirectoryA");
+    check(call_import(c, "WSOCK32.dll", "htonl", {0x01020304u}) == 0x04030201u &&
+              call_import(c, "WSOCK32.dll", "htons", {0x0102u}) == 0x0201u &&
+              call_import(c, "WSOCK32.dll", "inet_addr", {put_str("192.168.0.1")}) == 0xc0a80001u &&
+              call_import(c, "WSOCK32.dll", "inet_addr", {put_str("localhost")}) == 0xffffffffu,
+          "Winsock byte-order helpers and inet_addr");
+    check(call_import(c, "MSACM32.dll", "acmStreamOpen", {0, 0, 0, 0, 0, 0, 0, 0}) == 8 &&
+              call_import(c, "MSACM32.dll", "acmFormatSuggest", {0, 0, 0, 0, 0}) == 8,
+          "the Audio Compression Manager answers MMSYSERR_NOTSUPPORTED");
+    check(call_import(c, "KERNEL32.dll", "OpenEventA", {0x1f0003u, 0, put_str("Global\\None")}) ==
+                  0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 2,
+          "OpenEventA of a name nobody created fails with ERROR_FILE_NOT_FOUND");
     uint32_t dst = scratch_block(64);
     call_import(c, "KERNEL32.dll", "lstrcpyA", {dst, s1});
     uint32_t s2 = put_str(" TB");
@@ -4129,6 +4456,20 @@ static void test_registry(X86 *c) {
     wr32(ddata, 3);
     check(call_import(c, "ADVAPI32.dll", "RegSetValueExA", {hk, dname, 0, 4, ddata, 4}) == 0,
           "RegSetValueExA(REG_DWORD)");
+    // RegEnumKeyA walks subkeys with narrow names: none until one is made,
+    // then its name, then no more; a short buffer answers with the size
+    // needed.
+    uint32_t name = scratch_block(64), child = scratch_block(4);
+    check(call_import(c, "ADVAPI32.dll", "RegEnumKeyA", {hk, 0, name, 64}) == 259,
+          "RegEnumKeyA past the last subkey answers ERROR_NO_MORE_ITEMS");
+    call_import(c, "ADVAPI32.dll", "RegCreateKeyExA",
+                {hk, put_str("Narrow"), 0, 0, 0, 0, 0, child, 0});
+    check(call_import(c, "ADVAPI32.dll", "RegEnumKeyA", {hk, 0, name, 64}) == 0 &&
+              gm_str(name) == "Narrow" &&
+              call_import(c, "ADVAPI32.dll", "RegEnumKeyA", {hk, 1, name, 64}) == 259,
+          "RegEnumKeyA names a subkey in narrow characters");
+    check(call_import(c, "ADVAPI32.dll", "RegEnumKeyA", {hk, 0, name, 2}) == 234,
+          "RegEnumKeyA with a buffer too small answers ERROR_MORE_DATA");
     check(call_import(c, "ADVAPI32.dll", "RegCloseKey", {hk}) == 0, "RegCloseKey");
 
     OsStat st{};
@@ -4189,6 +4530,12 @@ static void test_import_coverage(X86 *c) {
         std::set<uint32_t> trampolines, data;
         for (const auto &import : expect.imports) {
             uint32_t value = rd32(import.slot);
+            // A slot the loader bound to an auxiliary module's own export
+            // holds that export's address: neither a trampoline nor a data
+            // symbol this runtime registered.
+            if (const LoaderModule *m = loader_module_containing(value))
+                if (m->base != loader_image_base())
+                    continue;
             if (imports_is_trampoline(value))
                 trampolines.insert(value);
             else
@@ -5854,6 +6201,27 @@ static void test_delphi_registry_version() {
     wr8(s + 31, 0);
     check(call_import(&c, "OLE32.dll", "IsEqualGUID", {s, s + 16}) == 0,
           "IsEqualGUID compares final byte");
+    // StringFromGUID2: the registry form, UTF-16, terminator counted in.
+    const uint8_t guid[16] = {0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x89,
+                              0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10};
+    memcpy(g_mem + s, guid, sizeof guid);
+    uint32_t wide = s + 0x400;
+    memset(g_mem + wide, 0x5a, 0x80);
+    check(call_import(&c, "OLE32.dll", "StringFromGUID2", {s, wide, 0x72}) == 39 &&
+              gm_wstr(wide) == "{12345678-CDEF-89AB-FEDC-BA9876543210}" && rd16(wide + 76) == 0 &&
+              rd16(wide + 78) == 0x5a5a,
+          "StringFromGUID2 registry form, terminated, buffer past it untouched");
+    check(call_import(&c, "OLE32.dll", "StringFromGUID2", {s, wide, 38}) == 0,
+          "StringFromGUID2 with fewer than 39 characters fails");
+    // CLSIDFromString is its inverse, and refuses anything but that form.
+    uint32_t parsed = s + 0x100;
+    memset(g_mem + parsed, 0xa5, 16);
+    check(call_import(&c, "OLE32.dll", "CLSIDFromString", {wide, parsed}) == 0 &&
+              memcmp(g_mem + parsed, guid, sizeof guid) == 0,
+          "CLSIDFromString reads back what StringFromGUID2 wrote");
+    wr16(wide + 2, 'x');
+    check(call_import(&c, "OLE32.dll", "CLSIDFromString", {wide, parsed}) == 0x800401f3u,
+          "CLSIDFromString refuses text that is not the registry form");
     call_import(&c, "OLE32.dll", "CoTaskMemFree", {p});
     check(!p || !heap_owns(p), "CoTaskMemFree releases storage");
 }
@@ -7098,6 +7466,8 @@ int main(int argc, char **argv) {
     test_heap_shims(c);
     test_memory_shims_2(c);
     test_files(c);
+    test_native_file_api(c);
+    test_sys_alloc_string(c);
     test_version_resource(c);
     test_pinned_clock(c);
     test_cadence_trace(c);

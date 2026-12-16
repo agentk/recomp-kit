@@ -23,16 +23,20 @@ void interface_null(X86 *c) {
     set_eax(c, 0);
 }
 
+// Steam's flat API is cdecl: its callers clean the stack (`add esp, 4` after
+// a call with one argument, 8 after two), so a shim that popped its arguments
+// would skew it by that much per call. Zero-argument entries pop only the
+// return address either way.
 const ImportShim shims[] = {
-    {"steam_api.dll", "SteamAPI_RestartAppIfNecessary", 1, restart_if_necessary},
+    {"steam_api.dll", "SteamAPI_RestartAppIfNecessary", ARGC_CDECL, restart_if_necessary},
     {"steam_api.dll", "SteamAPI_Init", 0, api_init},
     {"steam_api.dll", "SteamAPI_Shutdown", 0, api_shutdown},
     {"steam_api.dll", "SteamAPI_RunCallbacks", 0, no_op},
-    {"steam_api.dll", "SteamAPI_RegisterCallback", 2, no_op},
-    {"steam_api.dll", "SteamAPI_UnregisterCallback", 1, no_op},
+    {"steam_api.dll", "SteamAPI_RegisterCallback", ARGC_CDECL, no_op},
+    {"steam_api.dll", "SteamAPI_UnregisterCallback", ARGC_CDECL, no_op},
     // (callback, apicall): the 64-bit API call handle takes two dwords.
-    {"steam_api.dll", "SteamAPI_RegisterCallResult", 3, no_op},
-    {"steam_api.dll", "SteamAPI_UnregisterCallResult", 3, no_op},
+    {"steam_api.dll", "SteamAPI_RegisterCallResult", ARGC_CDECL, no_op},
+    {"steam_api.dll", "SteamAPI_UnregisterCallResult", ARGC_CDECL, no_op},
     {"steam_api.dll", "SteamUser", 0, interface_null},
     {"steam_api.dll", "SteamUtils", 0, interface_null},
     {"steam_api.dll", "SteamFriends", 0, interface_null},

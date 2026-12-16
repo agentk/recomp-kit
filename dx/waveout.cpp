@@ -369,17 +369,48 @@ void set_volume(X86 *c) {
 void num_devices(X86 *c) {
     set_eax(c, 1);
 }
+// waveOutGetDevCaps(device, caps, size): the one device takes every PCM
+// format up to 96 kHz in stereo. A driver that enumerates formats from these
+// bits (fmodex.dll does) would otherwise read the caller's stack.
+void out_caps(bool wide, X86 *c) {
+    uint32_t p = arg(c, 1), size = arg(c, 2);
+    if (!p || size < 44 || !gm_valid(p, 44)) {
+        set_eax(c, 11); // MMSYSERR_INVALPARAM
+        return;
+    }
+    memset(g_mem + p, 0, 44);
+    wr16(p, 1);     // wMid
+    wr16(p + 2, 1); // wPid
+    const std::string name = "recomp wave out";
+    if (wide)
+        gm_put_wstr(p + 4, name, 32);
+    else
+        gm_put_str(p + 4, name.c_str(), 32);
+    wr32(p + 36, 0x7fffffffu); // dwFormats
+    wr16(p + 40, 2);           // wChannels
+    set_eax(c, 0);
+}
+void out_caps_wide(X86 *c) {
+    out_caps(true, c);
+}
+void out_caps_narrow(X86 *c) {
+    out_caps(false, c);
+}
+// waveOutGetDevCaps(device, caps, size): the one device takes every PCM
+// format up to 96 kHz in stereo. A driver that enumerates formats from these
+// bits (fmodex.dll does) would otherwise read the caller's stack.
 #define W(name, n, fn)                                                                             \
     {"WINMM.dll", #name, n, fn}, {                                                                 \
         "_INMM.dll", #name, n, fn                                                                  \
     }
 const ImportShim shims[] = {
-    W(waveOutOpen, 6, open_wave),        W(waveOutClose, 1, close_wave),
-    W(waveOutPrepareHeader, 3, prepare), W(waveOutUnprepareHeader, 3, unprepare),
-    W(waveOutWrite, 3, write_wave),      W(waveOutPause, 1, pause_wave),
-    W(waveOutRestart, 1, restart),       W(waveOutReset, 1, reset_wave),
-    W(waveOutGetPosition, 3, position),  W(waveOutSetVolume, 2, set_volume),
-    W(waveOutGetNumDevs, 0, num_devices)};
+    W(waveOutOpen, 6, open_wave),           W(waveOutClose, 1, close_wave),
+    W(waveOutPrepareHeader, 3, prepare),    W(waveOutUnprepareHeader, 3, unprepare),
+    W(waveOutWrite, 3, write_wave),         W(waveOutPause, 1, pause_wave),
+    W(waveOutRestart, 1, restart),          W(waveOutReset, 1, reset_wave),
+    W(waveOutGetPosition, 3, position),     W(waveOutSetVolume, 2, set_volume),
+    W(waveOutGetNumDevs, 0, num_devices),   W(waveOutGetDevCapsA, 3, out_caps_narrow),
+    W(waveOutGetDevCapsW, 3, out_caps_wide)};
 } // namespace
 void waveout_register() {
     imports_register(shims, std::size(shims));

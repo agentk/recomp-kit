@@ -486,6 +486,10 @@ const ImportShim g_xinput13_exports[] = {
     {"XINPUT1_3.dll", "XInputGetBatteryInformation", 3, XInputGetBatteryInformation_},
     {"XINPUT1_3.dll", "XInputGetKeystroke", 3, XInputGetKeystroke_},
     {"XINPUT1_3.dll", "XInputGetDSoundAudioDeviceGuids", 3, XInputGetDSoundAudioDeviceGuids_},
+    // The ordinals a program may import instead of the names.
+    {"XINPUT1_3.dll", "ord1", 1, XInputEnable_},
+    {"XINPUT1_3.dll", "ord2", 2, XInputGetState_},
+    {"XINPUT1_3.dll", "ord3", 2, XInputSetState_},
 };
 const ImportShim g_xinput14_exports[] = {
     {"XINPUT1_4.dll", "XInputGetState", 2, XInputGetState_},
@@ -495,6 +499,9 @@ const ImportShim g_xinput14_exports[] = {
     {"XINPUT1_4.dll", "XInputGetBatteryInformation", 3, XInputGetBatteryInformation_},
     {"XINPUT1_4.dll", "XInputGetKeystroke", 3, XInputGetKeystroke_},
     {"XINPUT1_4.dll", "XInputGetAudioDeviceIds", 5, XInputGetAudioDeviceIds_},
+    {"XINPUT1_4.dll", "ord1", 1, XInputEnable_},
+    {"XINPUT1_4.dll", "ord2", 2, XInputGetState_},
+    {"XINPUT1_4.dll", "ord3", 2, XInputSetState_},
 };
 const ImportShim g_xinput910_exports[] = {
     {"XINPUT9_1_0.dll", "XInputGetState", 2, XInputGetState_},

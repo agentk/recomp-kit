@@ -413,6 +413,7 @@ MMX_BINARY = {
     "PADDUSB": ("mmx_paddus", 8), "PADDUSW": ("mmx_paddus", 16),
     "PSUBUSB": ("mmx_psubus", 8), "PSUBUSW": ("mmx_psubus", 16),
     "PMULLW": ("mmx_pmullw", 0), "PMULHW": ("mmx_pmulhw", 0), "PMADDWD": ("mmx_pmaddwd", 0),
+    "PMAXSW": ("mmx_pmaxsw", 0), "PMINSW": ("mmx_pminsw", 0),
     "PCMPEQB": ("mmx_pcmpeq", 8), "PCMPEQW": ("mmx_pcmpeq", 16), "PCMPEQD": ("mmx_pcmpeq", 32),
     "PCMPGTB": ("mmx_pcmpgt", 8), "PCMPGTW": ("mmx_pcmpgt", 16), "PCMPGTD": ("mmx_pcmpgt", 32),
     "PACKSSWB": ("mmx_packsswb", 0), "PACKSSDW": ("mmx_packssdw", 0),
@@ -1021,6 +1022,14 @@ class Image(object):
             self.md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
         except ImportError:            # length checking is optional
             self.md = None
+
+    #: What decodes at each address, asked for once; filled on first use,
+    #: since the tests build an Image field by field. The bytes are fixed,
+    #: and discovery recovers the same code for every pointer that names an
+    #: address inside it: without this, d3dcompiler_43.dll took 37 minutes to
+    #: translate instead of eight.
+    _decoded = None                  # va -> (mnemonic, size, op_str, Insn | None, error | None)
+    _ends = None                     # (va, listing mnemonic) -> end of the instruction
 
     @staticmethod
     def rebase(data, directory, delta):
@@ -1794,43 +1803,39 @@ class Image(object):
                 if (va in seen or claimed or va in boundary_set or not (lo <= va < hi)
                         or untranslated_policy(va)):
                     break
-                got = list(self.md.disasm(self.data[va - self.base:va - self.base + 16],
-                                          va, count=1))
-                if not got or got[0].address + got[0].size > hi:
+                dec = self.decode(va)
+                if not dec or va + dec[1] > hi:
                     if bounds is not None:
                         self.md.detail = False
                         return []
                     break
-                ci = got[0]
+                mnem, size, op_str, ins, error = dec
                 index = bisect_right(boundaries, va)
-                if index < len(boundaries) and ci.address + ci.size > boundaries[index]:
+                if index < len(boundaries) and va + size > boundaries[index]:
                     break  # Do not consume another candidate's first opcode byte.
-                if ci.mnemonic in ("int3", "hlt", "(bad)"):
+                if mnem in ("int3", "hlt", "(bad)"):
                     if bounds is not None:
                         self.md.detail = False
                         return []
                     break
-                try:
-                    seen[va] = self.to_insn(ci)
-                except TranslateError as e:
+                if error is not None:
                     self.recover_errors.append(
-                        "%08x: recovery abandoned at %08x: %s" % (start, ci.address, e))
+                        "%08x: recovery abandoned at %08x: %s" % (start, va, error))
                     self.md.detail = False
                     return []
-                nxt = ci.address + ci.size
-                if ci.op_str.startswith("0x") and (
-                        ci.mnemonic == "jmp" or ci.mnemonic.startswith("j")):
-                    t = int(ci.op_str, 16)
+                seen[va] = ins
+                if op_str.startswith("0x") and (mnem == "jmp" or mnem.startswith("j")):
+                    t = int(op_str, 16)
                     if (abs(t - start) <= self.RECOVER_WINDOW and t not in listed
                             and lo <= t < hi and self.is_exec(t)):
                         pending.append(t)
-                if ci.mnemonic in ("ret", "retn", "jmp"):
+                if mnem in ("ret", "retn", "jmp"):
                     break
-                if (ci.mnemonic == "call" and (
-                        (ci.op_str.startswith("0x") and int(ci.op_str, 16) in self.noreturn_callees)
-                        or noreturn_import(seen[va], getattr(self, "iat_names", {})))):
+                if (mnem == "call" and (
+                        (op_str.startswith("0x") and int(op_str, 16) in self.noreturn_callees)
+                        or noreturn_import(ins, getattr(self, "iat_names", {})))):
                     break
-                va = nxt
+                va = va + size
             else:
                 truncated = True
         self.md.detail = False
@@ -1841,6 +1846,46 @@ class Image(object):
             return []
         return [seen[a] for a in sorted(seen)]
 
+    def decode(self, va):
+        """`(mnemonic, size, op_str, Insn, error)` for the instruction at `va`.
+
+        The bytes are fixed, so an address decodes the same way however often
+        it is asked, and discovery asks for the same function once per dword
+        that names an address inside it. `error` is the TranslateError the
+        listing form could not be built with, and then the Insn is None.
+        The Insn is a new object each call: a caller that patches the ones it
+        keeps does not touch the cached one. None when nothing decodes there.
+        """
+        if self._decoded is None:
+            self._decoded = {}
+        hit = self._decoded.get(va, False)
+        if hit is False:
+            if self.md is None or not (self.base <= va < self.end):
+                return None
+            detail = self.md.detail
+            self.md.detail = True
+            try:
+                got = list(self.md.disasm(self.data[va - self.base:va - self.base + 16],
+                                          va, count=1))
+                if not got:
+                    hit = None
+                else:
+                    # Under the same detail flag: capstone reads the operands
+                    # lazily, when the listing form asks for them.
+                    ci = got[0]
+                    try:
+                        hit = (ci.mnemonic, ci.size, ci.op_str, self.to_insn(ci), None)
+                    except TranslateError as e:
+                        hit = (ci.mnemonic, ci.size, ci.op_str, None, e)
+            finally:
+                self.md.detail = detail
+            self._decoded[va] = hit
+        if hit is None:
+            return None
+        ins = hit[3]
+        return hit[0], hit[1], hit[2], (
+            Insn(ins.addr, ins.mnem, ins.rep, list(ins.ops), ins.raw) if ins else None), hit[4]
+
     def insn_end(self, va, mnem):
         """Address just past the instruction at `va`, or None if unknown.
 
@@ -1848,6 +1893,16 @@ class Image(object):
         mnemonic; capstone reports the two separately, so skip a leading
         WAIT when the listing calls the instruction something else.
         """
+        key = (va, mnem)
+        if self._ends is None:
+            self._ends = {}
+        if key in self._ends:
+            return self._ends[key]
+        end = self._insn_end(va, mnem)
+        self._ends[key] = end
+        return end
+
+    def _insn_end(self, va, mnem):
         if self.md is None or not (self.base <= va and va + 16 <= self.end):
             return None
         o = va - self.base
@@ -2978,7 +3033,7 @@ class Translator(object):
                 writes.update((R_EAX, R_EDX))
             elif m in ("CDQ", "CWD"):
                 writes.add(R_EDX)
-            elif m in ("CBW", "CWDE", "LAHF", "XLAT"):
+            elif m in ("CBW", "CWDE", "LAHF", "XLAT", "XLATB"):
                 writes.add(R_EAX)
             else:
                 return unknown
@@ -4550,7 +4605,7 @@ class Translator(object):
             # AH = SF:ZF:0:AF:0:PF:1:CF
             return ["c->r[0] = (c->r[0] & 0xffff00ffu) | "
                     "(((x86_get_eflags(c) & 0xd5u) | 0x02u) << 8);"]
-        if m == "XLAT":
+        if m in ("XLAT", "XLATB"):  # Ghidra spells the operandless D7 XLATB
             return ["xlat(c);"]
         if m == "BSWAP":
             return [write_op(ops[0], 32, "bswap32(%s)" % read_op(ops[0], 32))]
@@ -5033,9 +5088,10 @@ class Translator(object):
             return L
         if m in ("NOP", "WAIT", "PAUSE"):
             return [";"]
-        if m == "EMMS":
+        if m in ("EMMS", "FEMMS"):
             # Every x87 register empty; TOP and the values are left alone.
-            # Codecs call a bare `emms; ret` whatever CPUID said.
+            # Codecs call a bare `emms; ret` whatever CPUID said. FEMMS is
+            # 3D Now!'s form, and empties the tags the same way.
             return ["c->fpu_tag = 0xffffu;"]
         if m == "STMXCSR":
             # No translated SSE arithmetic changes MXCSR, so expose its reset value.
@@ -5046,6 +5102,10 @@ class Translator(object):
         # ------------------------------------------------------------ x87 --
         if m.startswith("F"):
             return self.emit_x87(fn, ins, m, ops)
+
+        sse_integer = self.emit_sse_integer(ins, m, ops)
+        if sse_integer is not None:
+            return sse_integer
 
         if is_vector_insn(m, ins.ops or ()):
             # Not one of the forms modelled above: a trap says so if a guest
@@ -5308,13 +5368,76 @@ class Translator(object):
             return ["c->mm[%d] = %s(c->mm[%d], %s, %du);" % (dst.reg, fn, dst.reg, src(ops[1]), bits)]
         return ["c->mm[%d] = %s(c->mm[%d], %s);" % (dst.reg, fn, dst.reg, src(ops[1]))]
 
+    def emit_sse_integer(self, ins, m, ops):
+        """SSE2 integer forms on XMM registers: each 64-bit half takes what
+        runtime/x86.h computes for an MMn register, and the word extract and
+        insert and the byte mask read and write whole registers. DeathSpank's
+        vector math uses these with no feature test around them."""
+        if not ops:  # UD2 and the other operand-less forms that stay traps
+            return None
+
+        def half(op, i):
+            if op.kind == "xmm":
+                return "((uint64_t)c->xmm[%d][%d] | (uint64_t)c->xmm[%d][%d] << 32)" \
+                       % (op.reg, 2 * i, op.reg, 2 * i + 1)
+            return "rd64(%s + %du)" % (addr_expr(op), 8 * i)
+
+        def put_half(op, i, value):
+            if op.kind == "xmm":
+                return ["uint64_t h%d_ = %s;" % (i, value),
+                        "c->xmm[%d][%d] = (uint32_t)h%d_; c->xmm[%d][%d] = (uint32_t)(h%d_ >> 32);"
+                        % (op.reg, 2 * i, i, op.reg, 2 * i + 1, i)]
+            return ["wr64(%s + %du, %s);" % (addr_expr(op), 8 * i, value)]
+
+        def lane(op, i):
+            if op.kind == "xmm":
+                return "c->xmm[%d][%d]" % (op.reg, i)
+            return "rd32(%s + %du)" % (addr_expr(op), 4 * i)
+
+        dst = ops[0]
+        if m in MMX_SHIFT and len(ops) == 2 and ops[1].kind == "imm" and dst.kind == "xmm":
+            fn, bits = MMX_SHIFT[m]
+            L = ["uint64_t a0_ = %s, a1_ = %s;" % (half(dst, 0), half(dst, 1))]
+            L += put_half(dst, 0, "%s(a0_, %du, %du)" % (fn, ops[1].imm & 0xff, bits))
+            L += put_half(dst, 1, "%s(a1_, %du, %du)" % (fn, ops[1].imm & 0xff, bits))
+            return L
+        if m in MMX_BINARY and len(ops) == 2 and dst.kind == "xmm":
+            fn, bits = MMX_BINARY[m]
+            L = ["uint64_t a0_ = %s, a1_ = %s, b0_ = %s, b1_ = %s;"
+                 % (half(dst, 0), half(dst, 1), half(ops[1], 0), half(ops[1], 1))]
+            tail = ", %du" % bits if bits else ""
+            L += put_half(dst, 0, "%s(a0_, b0_%s)" % (fn, tail))
+            L += put_half(dst, 1, "%s(a1_, b1_%s)" % (fn, tail))
+            return L
+        if m == "PEXTRW" and ops[0].kind == "reg" and ops[0].size == 32 and ops[1].kind == "xmm" \
+                and ops[2].kind == "imm":
+            word = ops[2].imm & 7
+            return ["c->r[%d] = (uint32_t)((%s >> %du) & 0xffffu);"
+                    % (ops[0].reg, half(ops[1], word >> 2), 16 * (word & 3))]
+        if m == "PINSRW" and dst.kind == "xmm" and ops[2].kind == "imm":
+            word = ops[2].imm & 7
+            src = ("(uint64_t)(uint16_t)c->r[%d]" % ops[1].reg if ops[1].kind == "reg"
+                   else "(uint64_t)rd16(%s)" % addr_expr(ops[1]))
+            i, shift = word >> 2, 16 * (word & 3)
+            return (["uint64_t h_ = %s;" % half(dst, i),
+                     "h_ = (h_ & ~(0xffffull << %du)) | (%s << %du);" % (shift, src, shift)]
+                    + put_half(dst, i, "h_"))
+        if m == "PMOVMSKB" and ops[0].kind == "reg" and ops[0].size == 32 and ops[1].kind == "xmm":
+            return ["c->r[%d] = %s;" % (ops[0].reg, " | ".join(
+                "((%s >> %du) & 1u) << %d" % (lane(ops[1], j // 4), 8 * (j % 4) + 7, j)
+                for j in range(16)))]
+        return None
+
     def emit_sse_float(self, ins, m, ops):
         """SSE1 lane arithmetic and compares. Snapshot inputs before writing a
         destination that can alias either source (MOVHLPS is a common example)."""
-        math_ops = {"ADDPS":"+", "SUBPS":"-", "MULPS":"*", "DIVPS":"/"}
+        math_ops = {"ADDPS":"+", "SUBPS":"-", "MULPS":"*", "DIVPS":"/",
+                    "ADDPD": "+", "SUBPD": "-", "MULPD": "*", "DIVPD": "/"}
+        double_math = ("ADDPD", "SUBPD", "MULPD", "DIVPD")
         unary = ("SQRTPS", "RSQRTPS", "RCPPS", "RSQRTSS", "RCPSS")
         compares = ("CMPPS", "CMPSS", "CMPPD", "CMPSD")
-        forms = ("MINPS", "MAXPS", "MOVHLPS", "MOVLHPS", "MOVMSKPS", "CVTPS2PI", "CVTTPS2PI", "CVTPI2PS")
+        forms = ("MINPS", "MAXPS", "MOVHLPS", "MOVLHPS", "MOVMSKPS", "CVTPS2PI", "CVTTPS2PI", "CVTPI2PS",
+                 "CVTPS2PD", "CVTPD2PS", "CVTDQ2PD")
         if m not in math_ops and m not in unary and m not in compares and m not in forms:
             return None
         if m == "CMPSD" and not names_an_xmm(ins):
@@ -5339,12 +5462,33 @@ class Translator(object):
                     "c->xmm[%d][0] = sse_float_bits((float)(int32_t)value_);" % dst.reg,
                     "c->xmm[%d][1] = sse_float_bits((float)(int32_t)(value_ >> 32));" % dst.reg,
                     "c->fpu_tag = 0;"]
+        if m == "CVTDQ2PD":
+            # The two low dwords become two doubles, as signed integers.
+            return ["c->xmm[%d][0] = (uint32_t)sse_double_bits((double)(int32_t)%s); "
+                    "c->xmm[%d][1] = (uint32_t)(sse_double_bits((double)(int32_t)%s) >> 32); "
+                    "c->xmm[%d][2] = (uint32_t)sse_double_bits((double)(int32_t)%s); "
+                    "c->xmm[%d][3] = (uint32_t)(sse_double_bits((double)(int32_t)%s) >> 32);"
+                    % (dst.reg, lane(src,0), dst.reg, lane(src,0), dst.reg, lane(src,1),
+                       dst.reg, lane(src,1))]
+        if m == "CVTPS2PD":
+            # The two low floats become two doubles; a memory source is the
+            # 64 bits that holds them.
+            return ["double lo_ = (double)%s, hi_ = (double)%s;" % (value(src,0), value(src,1)),
+                    "c->xmm[%d][0] = (uint32_t)sse_double_bits(lo_); c->xmm[%d][1] = (uint32_t)(sse_double_bits(lo_) >> 32);" % (dst.reg,dst.reg),
+                    "c->xmm[%d][2] = (uint32_t)sse_double_bits(hi_); c->xmm[%d][3] = (uint32_t)(sse_double_bits(hi_) >> 32);" % (dst.reg,dst.reg)]
+        if m == "CVTPD2PS":
+            # The two doubles become the two low floats and the upper half
+            # is cleared. DeathSpank's math code converts a scalar double
+            # with it (00539762).
+            return ["float lo_ = (float)%s, hi_ = (float)%s;" % (value(src,0,True), value(src,1,True)),
+                    "c->xmm[%d][0] = sse_float_bits(lo_); c->xmm[%d][1] = sse_float_bits(hi_);" % (dst.reg,dst.reg),
+                    "c->xmm[%d][2] = 0u; c->xmm[%d][3] = 0u;" % (dst.reg,dst.reg)]
         if m in ("CVTPS2PI", "CVTTPS2PI"):
             return ["float lo_ = %s, hi_ = %s;" % (value(src,0),value(src,1)),
                     "uint32_t lo_i_ = sse_i32(c, lo_, %d), hi_i_ = sse_i32(c, hi_, %d);" % ((m == "CVTTPS2PI",)*2),
                     "c->mm[%d] = (uint64_t)lo_i_ | (uint64_t)hi_i_ << 32;" % dst.reg,
                     "c->fpu_tag = 0;"]
-        double = m in ("CMPPD", "CMPSD")
+        double = m in ("CMPPD", "CMPSD") or m in double_math
         scalar = m.endswith(("SS", "SD"))
         count = 1 if scalar else 2 if double else 4
         kind = "double" if double else "float"
@@ -5367,6 +5511,12 @@ class Translator(object):
                 result = ("1.0f / " if m.startswith("RSQRT") else "") + "recomp_sse_sqrtf(b%d_)" % i
             else:
                 result = "1.0f / b%d_" % i
+            if m in double_math:
+                L.append("uint64_t r%d_ = sse_arithmetic_double_bits(a%d_, b%d_, %s);"
+                         % (i, i, i, result))
+                L.append("c->xmm[%d][%d] = (uint32_t)r%d_; c->xmm[%d][%d] = (uint32_t)(r%d_ >> 32);"
+                         % (dst.reg, 2*i, i, dst.reg, 2*i+1, i))
+                continue
             bits = ("sse_arithmetic_bits(a%d_, b%d_, %s)" % (i,i,result)
                     if m in math_ops else "sse_float_bits(%s)" % result)
             L.append("c->xmm[%d][%d] = %s;" % (dst.reg,i,bits))
@@ -6202,6 +6352,7 @@ def main():
             return False
         if strength < 2 and not established_boundary and (
                 image.starts_with_utf16_run(t) or image.is_utf16_constant(t)
+                or image.starts_with_ascii_run(t)
                 or image.data[t - image.base:t - image.base + 2] == b"\x00\x00"):
             rejected.add(t)
             return False
@@ -6896,7 +7047,12 @@ def main():
                 if t in probed:
                     continue
                 probed.add(t)
+                # The narrow strings too. d3dcompiler_43.dll keeps its keyword
+                # tables in .text beside the code, and a pointer to one decodes
+                # as thousands of ordinary instructions that only the content
+                # check below refuses, after the whole run has been recovered.
                 if (t in owner or image.starts_with_utf16_run(t) or image.is_utf16_constant(t)
+                        or image.starts_with_ascii_run(t)
                         or image.data[t - image.base:t - image.base + 2] == b"\0\0"):
                     continue
                 probe = image.recover(t, owner)
