@@ -606,6 +606,7 @@ void dx_register_shims() {
     fmod_register();
     soundlib_register();
     galaxy_stub_register();
+    steam_api_register();
     bink_register();
     openal_register();
     vorbisfile_register();

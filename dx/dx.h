@@ -46,6 +46,7 @@ void redbook_frame_pump(X86 *c);
 void fmod_register();
 void soundlib_register();
 void galaxy_stub_register();
+void steam_api_register();
 void bink_register();
 void openal_register();
 void openal_reset();

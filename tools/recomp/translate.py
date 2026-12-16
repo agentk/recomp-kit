@@ -2026,7 +2026,10 @@ def seh_frame_sites(fn, image=None):
         for i, ins in enumerate(fn.insns):
             if ins.mnem != "MOV" or len(ins.ops) != 2:
                 continue
-            dst, src = (parse_operand(op) for op in ins.ops)
+            try:
+                dst, src = (parse_operand(op) for op in ins.ops)
+            except TranslateError:
+                continue
             if (not seh_chain_operand(dst, dst.base) or not seh_zero_base(fn, i, dst.base)
                     or src.kind != "reg" or src.size != 32):
                 continue

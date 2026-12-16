@@ -1018,6 +1018,17 @@ void s_SHGetFolderPathA(X86 *c) {
     set_eax(c, 0); // S_OK
 }
 
+void s_SHGetFolderPathW(X86 *c) {
+    uint32_t csidl = arg(c, 1), buf = arg(c, 4);
+    if (!buf) {
+        set_eax(c, 0x80070057u); // E_INVALIDARG
+        return;
+    }
+    std::string guest = shell_folder_guest_path(csidl, (csidl & 0x8000u) != 0);
+    gm_put_wstr(buf, guest, 260);
+    set_eax(c, 0); // S_OK
+}
+
 void s_SHGetSpecialFolderPathA(X86 *c) {
     uint32_t buf = arg(c, 1);
     std::string guest = shell_folder_guest_path(arg(c, 2), arg(c, 3) != 0);
@@ -2232,6 +2243,45 @@ static void a_GetUserNameA(X86 *c) {
     set_eax(c, 1);
 }
 
+// SECURITY_DESCRIPTOR is an opaque blob to the runtime: object security is
+// not enforced, so initialization writes the layout Windows documents (the
+// revision byte, the control word and the four pointer fields) and the DACL
+// entry tracks the caller's bits. Named-object creation paths read these
+// only to pass a SECURITY_ATTRIBUTES blob around.
+static void a_InitializeSecurityDescriptor(X86 *c) {
+    const uint32_t p = arg(c, 0), revision = arg(c, 1);
+    if (!p || !gm_valid(p, 20)) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        set_eax(c, 0);
+        return;
+    }
+    wr32(p, revision & 0xffff); // Revision, Sbz1 and a zeroed control word
+    wr32(p + 4, 0);             // Owner
+    wr32(p + 8, 0);             // Group
+    wr32(p + 0xc, 0);           // Sacl
+    wr32(p + 0x10, 0);          // Dacl
+    set_eax(c, 1);
+}
+
+static void a_SetSecurityDescriptorDacl(X86 *c) {
+    const uint32_t p = arg(c, 0), present = arg(c, 1);
+    const uint32_t acl = arg(c, 2), defaulted = arg(c, 3);
+    if (!p || !gm_valid(p, 20)) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t head = rd32(p);
+    head &= ~0x000c0000u; // SE_DACL_PRESENT | SE_DACL_DEFAULTED
+    if (present)
+        head |= 0x00040000u; // SE_DACL_PRESENT
+    if (defaulted)
+        head |= 0x00080000u; // SE_DACL_DEFAULTED
+    wr32(p, head);
+    wr32(p + 0xc, present ? acl : 0);
+    set_eax(c, 1);
+}
+
 // No AVIFile codec adapter is installed yet. Report missing codec support at
 // open instead of inventing a successful file interface and corrupting the
 // caller's stack. The game can follow its normal missing-video path.
@@ -2254,6 +2304,8 @@ static void avi_no_sample(X86 *c) {
 const ImportShim g_misc_shims[] = {
     // ADVAPI32
     {"ADVAPI32.dll", "GetUserNameA", 2, a_GetUserNameA},
+    {"ADVAPI32.dll", "InitializeSecurityDescriptor", 2, a_InitializeSecurityDescriptor},
+    {"ADVAPI32.dll", "SetSecurityDescriptorDacl", 4, a_SetSecurityDescriptorDacl},
     {"ADVAPI32.dll", "RegOpenKeyA", 3, a_RegOpenKeyA},
     {"ADVAPI32.dll", "RegOpenKeyExA", 5, a_RegOpenKeyExA},
     {"ADVAPI32.dll", "RegCreateKeyExA", 9, a_RegCreateKeyExA},
@@ -2283,7 +2335,12 @@ const ImportShim g_misc_shims[] = {
     // SHELL32
     {"SHELL32.dll", "ShellExecuteA", 6, s_ShellExecuteA},
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPathA},
+    // SHGetFolderPath moved to SHFOLDER.dll when it shipped; SHELL32 forwards
+    // to it from Windows 2000 on, and games import either.
+    {"SHELL32.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
+    {"SHELL32.dll", "SHGetFolderPathW", 5, s_SHGetFolderPathW},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
+    {"SHFOLDER.dll", "SHGetFolderPathW", 5, s_SHGetFolderPathW},
     // ole32
     {"ole32.dll", "CoInitialize", 1, o_CoInitialize},
     {"ole32.dll", "OleInitialize", 1, o_CoInitialize},
@@ -2392,6 +2449,7 @@ const ImportShim g_misc_shims[] = {
     {"d3dx9_26.dll", "D3DXVec3Normalize", 2, nullptr},
     {"DINPUT8.dll", "DirectInput8Create", 5, nullptr},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
+    {"SHFOLDER.dll", "SHGetFolderPathW", 5, s_SHGetFolderPathW},
     {"DSOUND.dll", "ord6", 3, nullptr}, // DirectSoundCaptureCreate
     // Wave in and out: the audio task owns the behaviour; these keep the
     // stack balanced until it lands.

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- A light SteamWorks stub (`steam_api.dll`): `SteamAPI_Init` reports an
+  initialized offline session, `SteamAPI_RestartAppIfNecessary` asks the game
+  to continue without Steam, and the callback, call-result and flat-interface
+  entry points answer. Titles whose startup guard requires Steam run.
+- New kernel32/advapi32/shell32 shims: `GetModuleHandleExA` (including the
+  from-address flag), `InitializeSecurityDescriptor` and
+  `SetSecurityDescriptorDacl` writing the documented SECURITY_DESCRIPTOR
+  layout, `InitializeCriticalSectionAndSpinCount`,
+  `InterlockedCompareExchange` and `InterlockedExchangeAdd`,
+  `GetWindowsDirectoryW`, `GetComputerNameExA`, `GetProcessTimes`, and
+  `SHGetFolderPathA/W` served from SHELL32 as well as SHFOLDER.
+- translate.py: the VC8 SEH frame prologue scan tolerated instructions its
+  operand parser rejects instead of aborting the translation.
 - Win32 file mapping accepts pagefile-backed mappings with zero-initialized
   storage and coherent views within the guest process.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where

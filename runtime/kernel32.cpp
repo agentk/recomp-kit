@@ -54,6 +54,7 @@ enum {
     ERROR_NOT_ENOUGH_MEMORY_ = 8,
     ERROR_NO_MORE_FILES_ = 18,
     ERROR_HANDLE_EOF_ = 38,
+    ERROR_MORE_DATA_ = 234,
     ERROR_ALREADY_EXISTS_ = 183,
     ERROR_CALL_NOT_IMPLEMENTED_ = 120,
 };
@@ -1198,6 +1199,34 @@ void k_GetModuleHandleW(X86 *c) {
     get_module_handle_named(c, gm_wstr(p));
 }
 
+void k_GetModuleHandleExA(X86 *c) {
+    const uint32_t flags = arg(c, 0), p = arg(c, 1), pout = arg(c, 2);
+    if (pout && gm_valid(pout, 4))
+        wr32(pout, 0);
+    if (flags & 0x10) { // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: p is an address in the module.
+        const LoaderModule *m = loader_module_containing(p);
+        if (!m) {
+            set_last_error(126); // ERROR_MOD_NOT_FOUND
+            set_eax(c, 0);
+            return;
+        }
+        if (pout)
+            wr32(pout, m->base);
+        set_eax(c, 1);
+        return;
+    }
+    if (!p) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        set_eax(c, 0);
+        return;
+    }
+    get_module_handle_named(c, gm_str(p));
+    const uint32_t handle = c->r[R_EAX];
+    if (handle && pout)
+        wr32(pout, handle);
+    set_eax(c, handle ? 1 : 0);
+}
+
 // A module handle is only handed out for a DLL the runtime has shims for.
 // Anything else fails the way a missing DLL does, so the guest takes its own
 // "feature unavailable" path instead of calling into nothing.
@@ -1994,6 +2023,14 @@ void k_InterlockedDecrement(X86 *c) {
 void k_InterlockedExchange(X86 *c) {
     set_eax(c, recomp_lock_xchg32(arg(c, 0), arg(c, 1)));
 }
+void k_InterlockedCompareExchange(X86 *c) {
+    // (Destination, Exchange, Comparand): store only when the word still holds
+    // Comparand; the old value either way.
+    set_eax(c, recomp_lock_cmpxchg32(arg(c, 0), arg(c, 2), arg(c, 1)));
+}
+void k_InterlockedExchangeAdd(X86 *c) {
+    set_eax(c, recomp_lock_xadd32(arg(c, 0), arg(c, 1)));
+}
 
 // CRITICAL_SECTION is 24 bytes. The fields the guest can read are kept where
 // Windows keeps them: LockCount at +4, RecursionCount at +8, OwningThread at
@@ -2007,6 +2044,10 @@ void k_InitializeCriticalSection(X86 *c) {
         wr32(p + 4, 0xffffffffu); // LockCount = -1 (unowned)
     }
     set_eax(c, 0);
+}
+void k_InitializeCriticalSectionAndSpinCount(X86 *c) {
+    k_InitializeCriticalSection(c);
+    set_eax(c, 1);
 }
 void k_EnterCriticalSection(X86 *c) {
     imports_call_leaves_surfaces();
@@ -4331,6 +4372,22 @@ void k_GetCurrentThread(X86 *c) {
 void k_GetCurrentProcess(X86 *c) {
     set_eax(c, 0xffffffffu);
 }
+// GetProcessTimes(handle, creation, exit, kernel, user): wall-clock derived
+// values are enough for the fingerprinting and progress uses games make.
+void k_GetProcessTimes(X86 *c) {
+    const uint32_t creation = arg(c, 1), exit_t = arg(c, 2), kernel = arg(c, 3), user = arg(c, 4);
+    const uint64_t now = os_monotonic_ns();
+    const uint64_t ft = 0x100000000ULL + now; // FILETIME epoch offset, nonzero
+    if (creation && gm_valid(creation, 8))
+        wr64(creation, ft);
+    if (exit_t && gm_valid(exit_t, 8))
+        wr64(exit_t, 0);
+    if (kernel && gm_valid(kernel, 8))
+        wr64(kernel, ft - 0x8000000ULL);
+    if (user && gm_valid(user, 8))
+        wr64(user, ft - 0x8000000ULL);
+    set_eax(c, 1);
+}
 void k_GetCurrentThreadId(X86 *c) {
     set_eax(c, cur_thread_id());
 }
@@ -5979,6 +6036,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetModuleFileNameW", 3, k_GetModuleFileNameW},
     {"KERNEL32.dll", "GetModuleHandleA", 1, k_GetModuleHandleA},
     {"KERNEL32.dll", "GetModuleHandleW", 1, k_GetModuleHandleW},
+    {"KERNEL32.dll", "GetModuleHandleExA", 3, k_GetModuleHandleExA},
     {"KERNEL32.dll", "LoadLibraryA", 1, k_LoadLibraryA},
     {"KERNEL32.dll", "LoadLibraryW", 1, k_LoadLibraryW},
     {"KERNEL32.dll", "LoadLibraryExW", 3, k_LoadLibraryExW},
@@ -6058,7 +6116,11 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "InterlockedIncrement", 1, k_InterlockedIncrement},
     {"KERNEL32.dll", "InterlockedDecrement", 1, k_InterlockedDecrement},
     {"KERNEL32.dll", "InterlockedExchange", 2, k_InterlockedExchange},
+    {"KERNEL32.dll", "InterlockedCompareExchange", 3, k_InterlockedCompareExchange},
+    {"KERNEL32.dll", "InterlockedExchangeAdd", 2, k_InterlockedExchangeAdd},
     {"KERNEL32.dll", "InitializeCriticalSection", 1, k_InitializeCriticalSection},
+    {"KERNEL32.dll", "InitializeCriticalSectionAndSpinCount", 2,
+     k_InitializeCriticalSectionAndSpinCount},
     {"KERNEL32.dll", "EnterCriticalSection", 1, k_EnterCriticalSection},
     {"KERNEL32.dll", "LeaveCriticalSection", 1, k_LeaveCriticalSection},
     {"KERNEL32.dll", "DeleteCriticalSection", 1, k_DeleteCriticalSection},
@@ -6083,6 +6145,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetCurrentThread", 0, k_GetCurrentThread},
     {"KERNEL32.dll", "GetCurrentThreadId", 0, k_GetCurrentThreadId},
     {"KERNEL32.dll", "GetCurrentProcess", 0, k_GetCurrentProcess},
+    {"KERNEL32.dll", "GetProcessTimes", 5, k_GetProcessTimes},
     {"KERNEL32.dll", "GetThreadPriority", 1, k_GetThreadPriority},
     {"KERNEL32.dll", "SetThreadPriority", 2, k_SetThreadPriority},
     {"KERNEL32.dll", "ExitProcess", 1, k_ExitProcess},

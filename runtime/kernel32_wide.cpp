@@ -47,6 +47,30 @@ void k_GetComputerNameA(X86 *c) {
 void k_GetComputerNameW(X86 *c) {
     computer_name(c, true);
 }
+// GetComputerNameExA(type, buffer, size): the same name for every format the
+// game may ask for; a capacity query (null buffer) reports the need.
+void k_GetComputerNameExA(X86 *c) {
+    const uint32_t out = arg(c, 1), psize = arg(c, 2);
+    const char name[] = "RECOMP-PC";
+    const uint32_t need = uint32_t(sizeof name);
+    if (!out) {
+        if (psize && gm_valid(psize, 4))
+            wr32(psize, need);
+        set_last_error(234); // ERROR_MORE_DATA
+        set_eax(c, 0);
+        return;
+    }
+    if (!psize || !gm_valid(psize, 4) || rd32(psize) < need) {
+        if (psize && gm_valid(psize, 4))
+            wr32(psize, need);
+        set_last_error(234); // ERROR_MORE_DATA
+        set_eax(c, 0);
+        return;
+    }
+    gm_put_str(out, name, rd32(psize));
+    wr32(psize, need - 1);
+    set_eax(c, 1);
+}
 void temp_path(X86 *c, bool wide) {
     const std::string path = RECOMP_GUEST_ROOT "\\Temp\\";
     const uint32_t cap = arg(c, 0), out = arg(c, 1), need = uint32_t(path.size()) + 1;
@@ -230,6 +254,12 @@ void k_GetFullPathNameW(X86 *c) {
 }
 void k_GetSystemDirectoryW(X86 *c) {
     const std::string dir = "C:\\Windows\\System32";
+    uint32_t cap = arg(c, 1);
+    set_eax(c, !arg(c, 0) || cap <= dir.size() ? (uint32_t)dir.size() + 1
+                                               : gm_put_wstr(arg(c, 0), dir, cap));
+}
+void k_GetWindowsDirectoryW(X86 *c) {
+    const std::string dir = "C:\\Windows";
     uint32_t cap = arg(c, 1);
     set_eax(c, !arg(c, 0) || cap <= dir.size() ? (uint32_t)dir.size() + 1
                                                : gm_put_wstr(arg(c, 0), dir, cap));
@@ -1098,6 +1128,7 @@ void k_EnumResourceNamesW(X86 *c) {
 
 static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "GetComputerNameA", 2, k_GetComputerNameA},
+    {"KERNEL32.dll", "GetComputerNameExA", 3, k_GetComputerNameExA},
     {"KERNEL32.dll", "GetComputerNameW", 2, k_GetComputerNameW},
     {"KERNEL32.dll", "GetTempPathA", 2, k_GetTempPathA},
     {"KERNEL32.dll", "GetTempPathW", 2, k_GetTempPathW},
@@ -1172,6 +1203,7 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "CreateDirectoryW", 2, k_CreateDirectoryW},
     {"KERNEL32.dll", "RemoveDirectoryW", 1, k_RemoveDirectoryW},
     {"KERNEL32.dll", "GetSystemDirectoryW", 2, k_GetSystemDirectoryW},
+    {"KERNEL32.dll", "GetWindowsDirectoryW", 2, k_GetWindowsDirectoryW},
     {"KERNEL32.dll", "GetVolumeInformationW", 8, k_GetVolumeInformationW},
     {"KERNEL32.dll", "GetDriveTypeW", 1, k_GetDriveTypeW},
     {"KERNEL32.dll", "GetLogicalDriveStringsW", 2, k_GetLogicalDriveStringsW},
