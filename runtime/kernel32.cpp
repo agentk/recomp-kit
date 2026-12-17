@@ -2633,6 +2633,13 @@ void sched_set_input_queue(bool (*pending)(), void (*drain)()) {
 void sched_set_checkpoint(void (*fn)()) {
     g_registry_checkpoint = fn;
 }
+
+// See win32.h at sched_set_pump. A function pointer, not a weak symbol, so a
+// host without a window simply leaves it null and pays nothing.
+static void (*g_scheduler_pump)() = nullptr;
+void sched_set_pump(void (*pump)()) {
+    g_scheduler_pump = pump;
+}
 void sched_set_thread_exit_observer(void (*fn)()) {
     g_thread_exit_observer = fn;
 }
@@ -3746,8 +3753,18 @@ static bool slice_clock_due() {
     return (n & 255u) == 0;
 }
 
+// The pump runs at most about once a millisecond, the cadence the host tick
+// gets from a clock read. Plain statics are safe: only the run thread reaches
+// here, and only while it holds the baton, so no second caller can race it.
+static uint64_t g_last_scheduler_pump_ns = 0;
+// Host work inside a pump can reach an import of its own (a mod callback that
+// logs, an audio refill); that checkpoint must not service the host again on
+// this stack.
+__thread bool t_in_scheduler_pump = false;
+
 static void scheduling_checkpoint(bool force) {
     bool yield = false;
+    bool pump = false;
     // Nothing to do unless a slice may be over or the host has signalled:
     // then the scheduler's lock is not taken at all, which on the web is an
     // atomic exchange on every guest import.
@@ -3766,6 +3783,20 @@ static void scheduling_checkpoint(bool force) {
     }
     if (pending)
         apply_host_signals_locked();
+    // The host's window events are serviced here as well as from the clock
+    // reads the tick rides on (sched_set_pump, win32.h): a front end that
+    // times itself through an auxiliary module's internal clock never reaches
+    // that source, and its events would sit unserviced while it spins. Same
+    // envelope as the tick - the run thread, holding the baton - and like the
+    // drain in the idle loop, it runs with the lock released. Read under the
+    // lock, since threads() belongs to it.
+    if (due && g_scheduler_pump && !t_in_scheduler_pump && threads()[t_self]->is_main) {
+        const uint64_t now_ns = os_monotonic_ns();
+        if (now_ns - g_last_scheduler_pump_ns >= 1000000ull) {
+            g_last_scheduler_pump_ns = now_ns;
+            pump = true;
+        }
+    }
     if (threads().size() >= 2 && !t_atomic && due) {
         GuestThread *me = threads()[t_self];
         const double now = sched_now();
@@ -3778,6 +3809,13 @@ static void scheduling_checkpoint(bool force) {
             yield = true;
     }
     g_sched_m.unlock();
+    // The pump goes first: after guest_yield this thread may no longer hold
+    // the baton, and the host's input delivery must not run beside guest code.
+    if (pump) {
+        t_in_scheduler_pump = true;
+        g_scheduler_pump();
+        t_in_scheduler_pump = false;
+    }
     if (yield)
         guest_yield();
 }

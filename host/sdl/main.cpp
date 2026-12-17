@@ -1375,6 +1375,15 @@ controls::Screen controls_screen() {
 
 // The housekeeping every turn does once the events are in.
 void after_events() {
+    // The close request is acted on here on EVERY pass, above the rate limit
+    // below. Gated, it waited for a pass at least 4 ms after the one that
+    // received the event - and a front end that never blocks again (an
+    // unthrottled menu, a movie's decode loop) never passes through here at
+    // the right moment, leaving the window up with the request taken and no
+    // WM_CLOSE posted. Two flag reads cost nothing next to the servicing that
+    // already happened this pass.
+    if (g_close_requested && !boot_close_requested())
+        boot_request_close("the window was closed");
     // idle_wait() calls this on every guest block, which happens thousands of
     // times a second (frame-limit waits, scheduler yields, clock-spin sleeps).
     // The controls/gamepad/pump work below is far too heavy to run that often:
@@ -1436,9 +1445,6 @@ void after_events() {
     // Captured input owns the pointer: sample its current position even
     // without an event for our window, and deliver only changes.
     sample_captured_pointer();
-
-    if (g_close_requested && !boot_close_requested())
-        boot_request_close("the window was closed");
 }
 
 // Borderless is a desktop window: keep the entire drawable inside the usable
@@ -2069,13 +2075,28 @@ int main(int argc, char **argv) {
     // a guest blocked on an event an input message signals is not waiting
     // for a pump that only its own clock read would trigger.
     sched_set_input_queue(input_pending, drain_input);
+    // And services the host from the checkpoint every guest import passes:
+    // a front end that times itself through an auxiliary module's own clock
+    // (the menu's backdrop movie does) never reads the source this tick rides
+    // on, so without this its keyboard, mouse and close requests wait for a
+    // guest block that may never come.
+    sched_set_pump(pump);
     options.idle_wait = idle_wait;
     options.report = report;
     // No run deadline: the run ends when the user closes the window. The
     // watchdog still backs the close, so a guest that ignores WM_CLOSE
     // cannot leave a window on screen with nothing behind it.
     options.deadline_seconds = 0.0;
-    options.close_unwind_grace = 15.0;
+    // The intro movie's decode loop never polls its message queue, so a
+    // WM_CLOSE taken mid-movie waits for the movie to end before the menu
+    // loop drains it: about 21 seconds from the movie's start. Fifteen
+    // seconds unwound the guest mid-movie; twenty-five lets it finish.
+    // RECOMP_CLOSE_UNWIND_GRACE overrides, for watching what the guest does
+    // with a close it has not acted on yet.
+    if (const char *v = recomp_env("CLOSE_UNWIND_GRACE"))
+        options.close_unwind_grace = strtod(v, nullptr);
+    else
+        options.close_unwind_grace = 25.0;
     options.close_watchdog_grace = 30.0;
 
     if (!boot_load(options)) {

@@ -253,6 +253,14 @@ void sched_set_input_queue(bool (*pending)(), void (*drain)());
 // otherwise sleep it out with the input waiting; this wakes it to look again.
 // Safe from any thread, and free when nothing is parked.
 void sched_input_arrived();
+// The host's event servicing, run from the scheduling checkpoint every guest
+// import passes. The host tick rides on the guest's own clock reads, and a
+// front end that times itself through an auxiliary module's internal clock
+// never reaches that source and never blocks: its window events would sit
+// unserviced for as long as the guest spins. The runtime calls this only on
+// the run thread while it holds the baton - the same envelope a clock read
+// gives the tick - rate-limited to about a millisecond.
+void sched_set_pump(void (*pump)());
 // Ends the drive: puts the roster back as it was, hands the baton to a worker
 // that can use it or leaves it free if none can, and deregisters. A baton
 // parked on this thread - retired, and never going to yield again - would

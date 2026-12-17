@@ -572,6 +572,162 @@ void u_GetClientRect(X86 *c) {
     set_eax(c, 1);
 }
 
+// GetWindowInfo(hwnd, WINDOWINFO*). WINDOWINFO is 64 bytes on this platform:
+// cbSize, the window rect, the client rect, the styles, the window status,
+// the border widths, the window class atom and the creator version. The
+// runtime models no non-client area (AdjustWindowRectEx keeps the client and
+// window rects equal), so the client rect is the window rect at the window's
+// screen position, borders are 0, and the window status 0 (not modal).
+// cbSize must be exactly sizeof(WINDOWINFO), as on Windows.
+void u_GetWindowInfo(X86 *c) {
+    Window *w = find_window(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (!w || !p || rd32(p) != 0x40) {
+        set_eax(c, 0);
+        return;
+    }
+    int32_t x, y;
+    client_origin(w->hwnd, &x, &y);
+    wr32(p + 0x04, x);
+    wr32(p + 0x08, y);
+    wr32(p + 0x0c, x + w->w);
+    wr32(p + 0x10, y + w->h);
+    wr32(p + 0x14, x);
+    wr32(p + 0x18, y);
+    wr32(p + 0x1c, x + w->w);
+    wr32(p + 0x20, y + w->h);
+    wr32(p + 0x24, w->style);
+    wr32(p + 0x28, w->exstyle);
+    wr32(p + 0x2c, 0);
+    wr32(p + 0x30, 0);
+    wr32(p + 0x34, 0);
+    uint32_t atom = 0;
+    const auto cls = classes().find(w->cls);
+    if (cls != classes().end())
+        atom = cls->second.atom;
+    wr32(p + 0x38, atom);
+    wr32(p + 0x3c, 0x0601); // the creator version a Windows 7 host reports
+    set_eax(c, 1);
+}
+
+// TrackMouseEvent(lpTME): 1 argument, stdcall. The runtime models no
+// hover/leave tracking, so the event the caller asked for never fires - that
+// costs the menu its hover highlight and nothing else. TRUE with the right
+// argument count keeps the caller's stack intact.
+void u_TrackMouseEvent(X86 *c) {
+    set_eax(c, 1);
+}
+
+// TranslateAcceleratorW(hwnd, hAccTable, lpMsg): 3 arguments, stdcall. No
+// accelerator table is modelled, so no key ever matches one - which is the
+// documented "not translated" answer (0), and the caller's message loop
+// dispatches the message normally.
+void u_TranslateAcceleratorW(X86 *c) {
+    set_eax(c, 0);
+}
+
+// wsprintfW(lpOut, lpFormat, ...): the wide varargs formatter, caller cleans
+// the stack (registered ARGC_CDECL). Covers the conversions the framework's
+// format strings use - %c, %s, %d, %i, %u, %x/%X with the '-', '0', width
+// and .precision flags and the 'l' modifier - and copies anything else
+// through literally. The answer is the number of wide characters written.
+void u_wsprintfW(X86 *c) {
+    const uint32_t out = arg(c, 0), fmt = arg(c, 1);
+    if (!out || !fmt) {
+        set_eax(c, 0);
+        return;
+    }
+    const std::string format = gm_wstr(fmt);
+    std::string text;
+    int next = 2; // the varargs start after out and fmt
+    auto next_arg = [&] { return arg(c, next++); };
+    auto pad = [](std::string body, bool left, bool zero, size_t width) {
+        if (body.size() >= width)
+            return body;
+        const std::string fill(body.size() < width ? width - body.size() : 0,
+                               zero && !left ? '0' : ' ');
+        return left ? body + fill : fill + body;
+    };
+    for (size_t i = 0; i < format.size();) {
+        if (format[i] != '%') {
+            text += format[i++];
+            continue;
+        }
+        size_t j = i + 1;
+        if (j < format.size() && format[j] == '%') {
+            text += '%';
+            i = j + 1;
+            continue;
+        }
+        bool left = false, zero = false;
+        while (j < format.size() && (format[j] == '-' || format[j] == '0')) {
+            left |= format[j] == '-';
+            zero |= format[j] == '0';
+            ++j;
+        }
+        std::string width_s;
+        while (j < format.size() && format[j] >= '0' && format[j] <= '9')
+            width_s += format[j++];
+        std::string prec_s;
+        if (j < format.size() && format[j] == '.') {
+            ++j;
+            while (j < format.size() && format[j] >= '0' && format[j] <= '9')
+                prec_s += format[j++];
+        }
+        while (j < format.size() && format[j] == 'l')
+            ++j; // 'l' is 4 bytes here as it is on this platform
+        if (j >= format.size())
+            break;
+        const char conv = format[j];
+        i = j + 1;
+        const size_t width = (size_t)strtoul(width_s.c_str(), nullptr, 10);
+        switch (conv) {
+        case 'c': {
+            const uint32_t v = next_arg();
+            if (left) {
+                text += (char)(v & 0xff);
+                text.append(width, ' ');
+            } else {
+                text.append(width, ' ');
+                text += (char)(v & 0xff);
+            }
+            break;
+        }
+        case 's': {
+            std::string s = gm_wstr(next_arg());
+            if (!prec_s.empty())
+                s = s.substr(0, (size_t)strtoul(prec_s.c_str(), nullptr, 10));
+            text += pad(s, left, false, width);
+            break;
+        }
+        case 'd':
+        case 'i': {
+            char body[16];
+            snprintf(body, sizeof body, "%d", (int32_t)next_arg());
+            text += pad(body, left, zero, width);
+            break;
+        }
+        case 'u': {
+            char body[16];
+            snprintf(body, sizeof body, "%u", next_arg());
+            text += pad(body, left, zero, width);
+            break;
+        }
+        case 'x':
+        case 'X': {
+            char body[16];
+            snprintf(body, sizeof body, conv == 'x' ? "%x" : "%X", next_arg());
+            text += pad(body, left, zero, width);
+            break;
+        }
+        default:
+            text += conv;
+            break;
+        }
+    }
+    set_eax(c, gm_put_wstr(out, text, wide_units(text) + 1));
+}
+
 void u_SystemParametersInfoA(X86 *c) {
     const uint32_t SPI_GETWORKAREA = 48;
     uint32_t action = arg(c, 0), param = arg(c, 2);
@@ -861,6 +1017,30 @@ bool paint_pending() {
 }
 
 void peek_message(X86 *c) {
+    // RECOMP_TRACE_QUEUE=1: which guest thread polls, and whether anything is
+    // queued that it cannot see. A message is only visible to its target
+    // window's owning thread (msg_matches), so a pump on another thread is
+    // the shape a deaf front end takes.
+    static const bool trace_queue = recomp_env("TRACE_QUEUE") != nullptr;
+    if (trace_queue) {
+        static int peeks_logged = 0;
+        static uint64_t last_ns = 0;
+        const uint64_t now_ns = os_monotonic_ns();
+        if (peeks_logged < 20 || now_ns - last_ns >= 1000000000ull) {
+            last_ns = now_ns;
+            ++peeks_logged;
+            size_t queued = queue().size();
+            uint32_t close_hwnd = 0, close_thread = 0;
+            for (const auto &m : queue())
+                if (m.message == 0x0010) {
+                    close_hwnd = m.hwnd;
+                    const Window *w = find_window(m.hwnd);
+                    close_thread = w ? w->thread : 0;
+                }
+            fprintf(stderr, "[queue] peek thread=%u queued=%zu wm_close=%08x(owner %u)\n",
+                    guest_current_thread_id(), queued, close_hwnd, close_thread);
+        }
+    }
     // The game's message loop is PeekMessageA and nothing else: it never calls
     // GetMessageA, so anything hung off that one never runs. Windows services
     // timers while a message is being retrieved, which is what makes this the
@@ -1812,6 +1992,10 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "UpdateWindow", 1, u_UpdateWindow},
     {"USER32.dll", "SetWindowPos", 7, u_SetWindowPos},
     {"USER32.dll", "GetWindowRect", 2, u_GetWindowRect},
+    {"USER32.dll", "GetWindowInfo", 2, u_GetWindowInfo},
+    {"USER32.dll", "TrackMouseEvent", 1, u_TrackMouseEvent},
+    {"USER32.dll", "TranslateAcceleratorW", 3, u_TranslateAcceleratorW},
+    {"USER32.dll", "wsprintfW", ARGC_CDECL, u_wsprintfW},
     {"USER32.dll", "GetClientRect", 2, u_GetClientRect},
     {"USER32.dll", "SystemParametersInfoA", 4, u_SystemParametersInfoA},
     {"USER32.dll", "AdjustWindowRectEx", 4, u_AdjustWindowRectEx},

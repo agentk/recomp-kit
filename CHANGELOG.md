@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Three USER32 entry points the front end's message-loop setup calls, each
+  previously unimplemented with an unknown stdcall argument count - which
+  skipped the caller's stack adjustment and silently broke the framework's
+  message loop (a menu deaf to keyboard and mouse, and a `WM_CLOSE` nothing
+  drained): `TrackMouseEvent` (1 argument; TRUE, no hover tracking modelled),
+  `TranslateAcceleratorW` (3 arguments; 0, no accelerator table modelled) and
+  `wsprintfW` (wide varargs, registered caller-cleans; covers `%c %s %d %i
+  %u %x %X` with the `-`, `0`, width and `.precision` flags and the `l`
+  modifier).
+- Smoke scripts can press the movement keys: `W`, `A`, `S`, `D`, `E` and `Q`
+  join `kKeys` (DirectInput set-1 codes), which gameplay reads but the front
+  end never did.
+- `GetWindowInfo(hwnd, WINDOWINFO*)` (stdcall, 2 arguments): the window and
+  client rects at the window's screen position - equal, since the runtime
+  models no non-client area - the window's recorded styles, the class atom
+  and a Windows 7 creator version. DeathSpank's front end calls it when a
+  mouse message reaches the intro movie; unimplemented with an unknown
+  argument count there, the call skipped the caller's stack adjustment and
+  the run fail-fasted.
+- Windowed host (`host/sdl`): the event pump no longer waits for the guest to
+  read the clock or block. `sched_set_pump` (runtime) lets a host register its
+  servicing with the scheduler, which calls it from the checkpoint every guest
+  import passes - on the run thread, holding the baton, about once a
+  millisecond. A front end that times itself through an auxiliary module's
+  internal clock (DeathSpank's menu, whose backdrop movie decodes that way)
+  never reaches the clock source the host tick rides on, so its keyboard, its
+  mouse and its close request used to wait for a guest block that may never
+  come; a quit taken at the menu left the window up with the music playing.
+  The close request is also acted on in the very pass that received it rather
+  than behind the housekeeping rate limit, which a guest that never blocks
+  again could skip for good.
 - Windows Management Instrumentation (`dx/wmi.cpp`): `CoCreateInstance` hands
   out the WMI locator, `ConnectServer` its services, and `CreateInstanceEnum`
   and `ExecQuery` an enumerator whose every `Next` answers with no row. That
