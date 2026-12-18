@@ -19,6 +19,12 @@
 // events and the lifetime.
 #include "../../mods/display_settings.h"
 #include "game_config.h"
+
+// [hooks] system_cursor: the guest shows the system cursor and reads the mouse
+// from window messages, so the host neither captures nor hides the pointer.
+#ifndef RECOMP_HOOK_SYSTEM_CURSOR
+#define RECOMP_HOOK_SYSTEM_CURSOR 0
+#endif
 #include "../../runtime/layout.h"
 #include "../../platform/os.h"
 #include "../audio.h"
@@ -424,6 +430,8 @@ bool window_fullscreen() {
 // what the guest is doing: an FMV reads the mouse exactly as gameplay does.
 bool pointer_capture_wanted() {
     if (!platform_ui_pointer_capture_supported())
+        return false;
+    if (RECOMP_HOOK_SYSTEM_CURSOR)
         return false;
     // Nothing to stand in for the system pointer until the guest has a display
     // surface of its own: while it is still showing plain windows - a launcher,

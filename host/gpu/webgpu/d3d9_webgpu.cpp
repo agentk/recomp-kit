@@ -2202,7 +2202,10 @@ class WebGpuRenderer final : public D9Backend {
         td.format = WGPUTextureFormat_BGRA8Unorm;
         td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
         WGPUTexture tex = wgpuDeviceCreateTexture(device_, &td);
-        const uint8_t black[4] = {0, 0, 0, 255};
+        // What a sampler with no texture reads, as Direct3D 9 reads it: nothing. DeathSpank's
+        // screen filter multiplies its displacement by the alpha of a sample from a
+        // stage it leaves empty; opaque there, the whole screen bends.
+        const uint8_t black[4] = {0, 0, 0, 0};
         for (uint32_t f = 0; f < layers; ++f) {
             WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
             dst.texture = tex;

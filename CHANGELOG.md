@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- The Direct3D 9 GPU renderers (Metal, Vulkan, WebGPU) bound an opaque black
+  stand-in to a sampler no texture is set on. Direct3D 9 reads such a sampler
+  as (0, 0, 0, 0), and DeathSpank's screen filter depends on it: it scales a
+  displacement of the whole scene by the alpha of a sample from a stage it
+  leaves empty, and with the stand-in opaque every edge on the screen bent.
+  The stand-in is transparent black now, and a host test pins it (a pixel is
+  painted, then a shader draws the alpha squared of a sample from an empty
+  stage: black).
+- Metal backend, for looking at a draw: `RECOMP_D3D9_DECL_DUMP=<dir>` writes
+  one file per distinct vertex layout (the shader's declared inputs, the
+  declaration and the stream strides), the vertex shader constants beside it,
+  and on a probed frame the constants of every draw of a shader that reads
+  constants through a0. A probed draw's line lists every sampler a texture is
+  set on (id, size, format, usage, depth) with the samplers the shader uses
+  and both constant tables. `RECOMP_D3D9_SHADER_DUMP` files start with a line
+  naming the shader's keys. A depth format such as INTZ no longer logs that
+  it is drawn as BGRA8: it is a depth buffer.
+- Windowed host: `[hooks] system_cursor = 1` (game.toml) keeps the system
+  cursor visible and never captures the pointer, for a game that shows the
+  Windows arrow cursor and reads the mouse from window messages. DeathSpank
+  does, and with the pointer captured and the cursor hidden its small
+  buttons could not be hit. Default 0: capture as before.
 - `dsound.dll` answers the exports FMOD Ex looks up by name before it will
   use a DirectSound output: `DirectSoundCreate8`, `DirectSoundEnumerateW`/`A`
   (one device, the default one, with a pointer to its GUID - FMOD drops a

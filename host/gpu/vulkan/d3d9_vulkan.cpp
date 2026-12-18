@@ -2320,7 +2320,10 @@ class VkRenderer final : public D9Backend {
             return VK_NULL_HANDLE;
         p.view = raw_view(p.image, cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
                           VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers);
-        const uint8_t black[4] = {0, 0, 0, 255};
+        // What a sampler with no texture reads, as Direct3D 9 reads it: nothing. DeathSpank's
+        // screen filter multiplies its displacement by the alpha of a sample from a
+        // stage it leaves empty; opaque there, the whole screen bends.
+        const uint8_t black[4] = {0, 0, 0, 0};
         for (uint32_t f = 0; f < layers; ++f) {
             Slice s = ring_alloc(4, 4);
             memcpy(s.data, black, 4);

@@ -10100,6 +10100,30 @@ static void test_d3d9_gpu_renderer() {
     }
     d.sampler_texture[0] = 0;
 
+    // A sampler no texture is set on reads (0, 0, 0, 0). The pixel is painted
+    // first, then ps 1.1: tex t0; dp4 r0, t0, t0 draws the sample's alpha
+    // squared: nothing, where an opaque stand-in would leave it white.
+    std::vector<uint8_t> ps_paint =
+        d9_words({0xFFFF0101u, 0x00000001u, 0x800F0000u, 0x90E40000u, 0x0000FFFFu});
+    std::vector<uint8_t> ps_unbound =
+        d9_words({0xFFFF0101u, 0x00000042u, 0xB00F0000u, 0x00000009u, 0x800F0000u, 0xB0E40000u,
+                  0xB0E40000u, 0x0000FFFFu});
+    d.ps = ps_paint.data();
+    d.ps_size = (uint32_t)ps_paint.size();
+    d.ps_key = 0;
+    host_d9_draw(&d);
+    d9_pixel(RT, 3, 3, p);
+    CHECK_EQ(p[0], 255);
+    CHECK_EQ(p[2], 255);
+    d.ps = ps_unbound.data();
+    d.ps_size = (uint32_t)ps_unbound.size();
+    d.ps_key = 0;
+    host_d9_draw(&d);
+    d9_pixel(RT, 3, 3, p);
+    CHECK_EQ(p[0], 0);
+    CHECK_EQ(p[1], 0);
+    CHECK_EQ(p[2], 0);
+
     // Shader model 3.0: outputs named by their dcl, and a rep loop on a defi
     // count. vs: dcl_position o0; dcl_color o1; mov o0, v0; mov o1, c0.
     // ps: defi i0 = 3; def c1 = 0.25; rep i0 { r0 += c1 }; oC0 = r0 (r0 starts at 0).

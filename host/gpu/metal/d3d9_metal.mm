@@ -42,6 +42,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -467,12 +468,15 @@ class Renderer final : public D9Backend {
         t = Tex{};
         t.desc = d;
         t.info = format_info(d.format, bc_);
-        if (t.info.conv == Conv::Unsupported) {
-            fprintf(stderr, "d3d9 metal: texture format %08x is drawn as BGRA8\n", d.format);
-            t.info.conv = Conv::Direct;
-        }
         bool depth =
             (d.usage & HOST_D9_USAGE_DEPTH) || t.info.pixel == MTLPixelFormatDepth32Float_Stencil8;
+        if (t.info.conv == Conv::Unsupported) {
+            // A depth format (INTZ and its kin) is a depth buffer below; only a
+            // colour format the table does not know is drawn as BGRA8.
+            if (!depth)
+                fprintf(stderr, "d3d9 metal: texture format %08x is drawn as BGRA8\n", d.format);
+            t.info.conv = Conv::Direct;
+        }
         if (depth)
             t.info.pixel = MTLPixelFormatDepth32Float_Stencil8;
         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
@@ -783,6 +787,7 @@ class Renderer final : public D9Backend {
             vkey = mix(vkey, strides);
         }
         (void)vertex_descriptor(d, vp, vkey, ascale);
+        dump_vertex_layout(vkey, vs_key, d, vp);
         for (uint32_t stream = 0; stream < 8; ++stream)
             if ((stream_mask_ >> stream & 1) &&
                 !(d.stream[stream].frequency & HOST_D9_STREAM_INSTANCE) &&
@@ -991,7 +996,7 @@ class Renderer final : public D9Backend {
                 stderr,
                 "probe draw %llu: rt %u/%u/%u depth %u vp %d,%d %dx%d prim %u x%u start %u base %d "
                 "ib %u stream0 %u+%u/%u inline %u vs %s ps %s z %u/%u/%u cull %u blend %u %u/%u "
-                "cw %x atest %u/%u fog %u tex0 %u c0 %g %g %g %g %s\n",
+                "cw %x atest %u/%u fog %u tex0 %u c0 %g %g %g %g %s",
                 (unsigned long long)draws_, d.target.color[0].id, d.target.color[0].face,
                 d.target.color[0].level, d.target.depth.id, d.viewport[0], d.viewport[1],
                 d.viewport[2], d.viewport[3], d.primitive, d.primitive_count, d.start,
@@ -999,6 +1004,32 @@ class Renderer final : public D9Backend {
                 d.stream[0].stride, d.inline_bytes, vs_hash, ps_hash, rs[7], rs[14], rs[23], rs[22],
                 rs[27], rs[19], rs[20], rs[168], rs[15], rs[25], rs[28], d.sampler_texture[0],
                 c0[0], c0[1], c0[2], c0[3], d.label ? d.label : "-");
+            for (uint32_t s = 0; s < 16; ++s)
+                if (d.sampler_texture[s]) {
+                    auto b = tex_ptr(d.sampler_texture[s]);
+                    fprintf(stderr, " | s%u tex %u %ux%u fmt %08x usage %x levels %u%s", s,
+                            d.sampler_texture[s], b ? b->desc.width : 0, b ? b->desc.height : 0,
+                            b ? b->desc.format : 0, b ? b->desc.usage : 0, b ? b->desc.levels : 0,
+                            b && b->depth ? " depth" : "");
+                }
+            // Every sampler a texture is set on, what the shader samples, and both
+            // constant tables as the draw saw them.
+            for (uint32_t st = 0; st < 16; ++st)
+                if (d.sampler_texture[st]) {
+                    auto tx = tex_ptr(d.sampler_texture[st]);
+                    fprintf(stderr, " | s%u tex %u %ux%u fmt %08x usage %x levels %u%s", st,
+                            d.sampler_texture[st], tx ? tx->desc.width : 0,
+                            tx ? tx->desc.height : 0, tx ? tx->desc.format : 0,
+                            tx ? tx->desc.usage : 0, tx ? tx->desc.levels : 0,
+                            tx && tx->depth ? " depth" : "");
+                }
+            fprintf(stderr, " | stages %x pconst", (unsigned)d9msl::pixel_sampler_mask(pp));
+            for (uint32_t i = 0; i < 32 && i < pp.max_const; ++i)
+                fprintf(stderr, " %.5g", d.pconst[i]);
+            fprintf(stderr, " vconst");
+            for (uint32_t i = 0; i < 19 && i < d.vconst_count; ++i)
+                fprintf(stderr, " %.5g", d.vconst[i]);
+            fputc('\n', stderr);
         }
     }
 
@@ -1774,6 +1805,10 @@ class Renderer final : public D9Backend {
             char path[1024];
             snprintf(path, sizeof path, "%s/%016llx.msl", dir, (unsigned long long)key);
             if (FILE *f = fopen(path, "w")) {
+                fprintf(f, "// %s %016llx (code %016llx, samplers %04x depth %04x)\n",
+                        pixel ? "pixel" : "vertex", (unsigned long long)key,
+                        (unsigned long long)code_key, (unsigned)p.sampler_mask,
+                        (unsigned)v.depth_mask);
                 fputs(src.c_str(), f);
                 fclose(f);
             }
@@ -1868,6 +1903,76 @@ class Renderer final : public D9Backend {
         vdescs_[key] = v;
         return v.desc;
     }
+    // RECOMP_D3D9_DECL_DUMP=<dir>: one file per distinct vertex layout, naming
+    // the shader, its declared inputs, the declaration and the stream strides;
+    // beside it <shader>.const holds the vertex shader constants of a layout
+    // still in use, taken again every 20 s so the last copy is from later play.
+    // On a probed frame (RECOMP_D3D9_PROBE_DUMPS) <shader>-<draw>.const holds
+    // them for every draw of a shader that reads constants through a0, the
+    // skinning ones: the palette each draw was given.
+    void dump_vertex_layout(uint64_t vkey, uint64_t vs_key, const HostD9Draw &d,
+                            const d9sh::Program &vp) {
+        static const char *dir = recomp_env("D3D9_DECL_DUMP");
+        if (!dir)
+            return;
+        auto write_constants = [&](uint64_t draw) {
+            char path[1024];
+            if (draw)
+                snprintf(path, sizeof path, "%s/%016llx-%llu.const", dir,
+                         (unsigned long long)vs_key, (unsigned long long)draw);
+            else
+                snprintf(path, sizeof path, "%s/%016llx.const", dir, (unsigned long long)vs_key);
+            if (FILE *f = fopen(path, "w")) {
+                fprintf(f, "vertex shader %016llx, %u constant registers:\n",
+                        (unsigned long long)vs_key, d.vconst_count);
+                for (uint32_t i = 0; i < d.vconst_count; ++i)
+                    if (d.vconst[4 * i] || d.vconst[4 * i + 1] || d.vconst[4 * i + 2] ||
+                        d.vconst[4 * i + 3])
+                        fprintf(f, "  c%-3u %12.6g %12.6g %12.6g %12.6g\n", i, d.vconst[4 * i],
+                                d.vconst[4 * i + 1], d.vconst[4 * i + 2], d.vconst[4 * i + 3]);
+                fclose(f);
+            }
+        };
+        static std::unordered_set<uint64_t> seen;
+        if (probing() && vp.relative)
+            write_constants(draws_ + 1);
+        static std::unordered_map<uint64_t, double> last_constants;
+        const double now = CACurrentMediaTime();
+        double &last = last_constants[vkey];
+        const bool first = seen.insert(vkey).second, constants_due = now - last >= 20.0;
+        if (!first && !constants_due)
+            return;
+        last = now;
+        write_constants(0);
+        if (!first)
+            return; // the layout is written once; its constants come again
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%016llx.txt", dir, (unsigned long long)vs_key);
+        if (FILE *f = fopen(path, "w")) {
+            fprintf(f, "vertex shader %016llx, inputs:\n", (unsigned long long)vs_key);
+            for (const d9sh::DclIn &in : vp.inputs)
+                if (in.type == d9sh::R_INPUT)
+                    fprintf(f, "  v%u usage %u index %u\n", in.index & 15, in.usage,
+                            in.usage_index);
+            fprintf(f, "declaration:\n");
+            for (uint32_t i = 0; i + 8 <= d.decl_size; i += 8) {
+                const uint8_t *e = d.decl + i;
+                uint16_t stream = (uint16_t)(e[0] | e[1] << 8);
+                if (stream == 0xff) {
+                    fprintf(f, "  end\n");
+                    break;
+                }
+                fprintf(f, "  stream %u offset %u type %u usage %u index %u\n", stream,
+                        (uint16_t)(e[2] | e[3] << 8), e[4], e[6], e[7]);
+            }
+            for (uint32_t s = 0; s < 8; ++s)
+                if (d.stream[s].stride)
+                    fprintf(f, "stream %u: stride %u frequency %u\n", s, d.stream[s].stride,
+                            d.stream[s].frequency);
+            fclose(f);
+        }
+    }
+
     VDesc make_vertex_descriptor(const HostD9Draw &d, const d9sh::Program &vp) {
         VDesc v;
         MTLVertexDescriptor *desc = [MTLVertexDescriptor vertexDescriptor];
@@ -2188,7 +2293,10 @@ class Renderer final : public D9Backend {
                                                                      height:1
                                                                   mipmapped:NO];
         t = [mtl_ newTextureWithDescriptor:td];
-        const uint8_t black[4] = {0, 0, 0, 255};
+        // What a sampler with no texture reads, as Direct3D 9 reads it: nothing. DeathSpank's
+        // screen filter multiplies its displacement by the alpha of a sample from a
+        // stage it leaves empty; opaque there, the whole screen bends.
+        const uint8_t black[4] = {0, 0, 0, 0};
         for (NSUInteger s = 0; s < (cube ? 6u : 1u); ++s)
             [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
                   mipmapLevel:0
