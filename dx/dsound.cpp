@@ -1746,9 +1746,85 @@ static ComObj *dsound_create() {
     return com_new(K_DSOUND);
 }
 
+// DirectSoundCreate8(lpGuid, ppDS8, pUnkOuter): the same object through
+// IDirectSound8, which the COM class registration above already provides.
+void DirectSoundCreate8(X86 *c) {
+    uint32_t out = arg(c, 1), outer = arg(c, 2);
+    if (!out || !gm_valid(out, 4)) {
+        com_ret(c, DSERR_INVALIDPARAM);
+        return;
+    }
+    wr32(out, 0);
+    if (outer) {
+        com_ret(c, CLASS_E_NOAGGREGATION);
+        return;
+    }
+    ComObj *ds = com_new(K_DSOUND);
+    uint32_t view = com_view(ds, IF_DSOUND8);
+    if (!view) {
+        com_release(ds);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    wr32(out, view);
+    LOGV("dsound: DirectSoundCreate8 -> %08x", view);
+    com_ret(c, DS_OK);
+}
+
+// A callback reads the string during the call, so guest memory it can address.
+uint32_t dup_string(const void *s, uint32_t bytes) {
+    uint32_t at = heap_alloc(bytes, true);
+    if (at)
+        memcpy(g_mem + at, s, bytes);
+    return at;
+}
+
+// DirectSoundEnumerate{W,A}(callback, context): one device, the default one.
+// The callback is cdecl, returns nonzero to stop, and is told once. Its GUID
+// is a pointer to sixteen zero bytes, the default device's: FMOD's callback
+// drops a device whose GUID pointer is null. The module name is ANSI in both
+// forms; only the description is wide in the W form.
+template <bool Wide> static void enumerate(X86 *c) {
+    uint32_t callback = arg(c, 0), context = arg(c, 1);
+    if (!callback) {
+        com_ret(c, DSERR_INVALIDPARAM);
+        return;
+    }
+    static const char narrow_description[] = "Default Audio Device";
+    static const wchar_t wide_description[] = L"Default Audio Device";
+    static const char module_name[] = "Primary Sound Driver";
+    const uint32_t guid = dup_string("", 16);
+    const uint32_t description =
+        dup_string(Wide ? (const void *)wide_description : narrow_description,
+                   Wide ? sizeof wide_description : sizeof narrow_description);
+    const uint32_t module = dup_string(module_name, sizeof module_name);
+    if (!guid || !description || !module) {
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    const uint32_t args[] = {guid, description, module, context};
+    guest_call(c, callback, args, 4);
+    com_ret(c, DS_OK);
+}
+
+// No capture is modelled: a capture device cannot be created or enumerated.
+void DirectSoundCaptureCreate(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (out && gm_valid(out, 4))
+        wr32(out, 0);
+    com_ret(c, DSERR_NODRIVER);
+}
+
 const ImportShim g_dsound_exports[] = {
     {"DSOUND.dll", "ord1", 3, DirectSoundCreate},
     {"DSOUND.dll", "DirectSoundCreate", 3, DirectSoundCreate},
+    {"DSOUND.dll", "DirectSoundCreate8", 3, DirectSoundCreate8},
+    {"DSOUND.dll", "DirectSoundEnumerateW", 2, enumerate<true>},
+    {"DSOUND.dll", "DirectSoundEnumerateA", 2, enumerate<false>},
+    {"DSOUND.dll", "DirectSoundCaptureEnumerateW", 2, enumerate<true>},
+    {"DSOUND.dll", "DirectSoundCaptureEnumerateA", 2, enumerate<false>},
+    {"DSOUND.dll", "DirectSoundCaptureCreate", 3, DirectSoundCaptureCreate},
+    {"DSOUND.dll", "DirectSoundCaptureCreate8", 3, DirectSoundCaptureCreate},
 };
 
 // A DirectSound object also answers to IDirectSound3DListener, and a buffer to
@@ -1761,6 +1837,10 @@ ComObj *dsound_qi(ComObj *self, ComIface want) {
 }
 ComObj *dsbuffer_qi(ComObj *self, ComIface want) {
     if (want == IF_DS3DBUFFER || want == IF_DSNOTIFY)
+        return self;
+    // The 3D listener lives on the primary buffer, as on Windows. FMOD asks
+    // the primary buffer for it when it opens a DirectSound output.
+    if (want == IF_DS3DLISTENER && self->is_primary_buffer)
         return self;
     return nullptr;
 }

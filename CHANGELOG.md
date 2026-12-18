@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `dsound.dll` answers the exports FMOD Ex looks up by name before it will
+  use a DirectSound output: `DirectSoundCreate8`, `DirectSoundEnumerateW`/`A`
+  (one device, the default one, with a pointer to its GUID - FMOD drops a
+  device whose GUID pointer is null) and the two capture functions (no
+  driver). The primary buffer answers `IDirectSound3DListener` on
+  QueryInterface, as the Windows primary buffer does. DeathSpank's FMOD
+  reported no DirectSound driver without these, and its audio never started.
 - `GetFileTime` (stdcall, 4 arguments): the open file's creation, access and
   write times from the host file. Unimplemented with an unknown argument count
   before, which left the caller's stack adjustment undone.

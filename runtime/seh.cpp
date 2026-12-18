@@ -174,7 +174,7 @@ void finish_dispatch(SehDispatch *d) {
 
 // Run the continuation from the checkpoint of the frame whose handler answered,
 // on this dispatcher's live stack, and only then return to that checkpoint.
-void finish_landing(X86 *c, SehFrame *landing, uint32_t reg) {
+[[noreturn]] void finish_landing(X86 *c, SehFrame *landing, uint32_t reg) {
     landing->finished = true;
     bool above = true;
     for (size_t i = state.frames.size(); i-- > 0;) {
