@@ -1035,6 +1035,24 @@ void k_GetFileInformationByHandle(X86 *c) {
     set_eax(c, 1);
 }
 
+void k_GetFileTime(X86 *c) {
+    HObj *o = handle_any(arg(c, 0));
+    const uint32_t created = arg(c, 1), accessed = arg(c, 2), written = arg(c, 3);
+    OsStat st{};
+    if (!o || o->kind != H_FILE || o->fd < 0 || os_fd_stat(o->fd, &st) != 0) {
+        set_last_error(ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    if (created)
+        put_filetime(created, st.ctime);
+    if (accessed)
+        put_filetime(accessed, st.atime);
+    if (written)
+        put_filetime(written, st.mtime);
+    set_eax(c, 1);
+}
+
 void k_CloseHandle(X86 *c) {
     if (!win32_close_handle(arg(c, 0))) {
         set_last_error(ERROR_INVALID_HANDLE_);
@@ -1247,7 +1265,7 @@ void k_GetModuleHandleExA(X86 *c) {
     const uint32_t flags = arg(c, 0), p = arg(c, 1), pout = arg(c, 2);
     if (pout && gm_valid(pout, 4))
         wr32(pout, 0);
-    if (flags & 0x10) { // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: p is an address in the module.
+    if (flags & 4) { // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: p is an address in the module.
         const LoaderModule *m = loader_module_containing(p);
         if (!m) {
             set_last_error(126); // ERROR_MOD_NOT_FOUND
@@ -4842,7 +4860,7 @@ void k_RaiseException(X86 *c) {
              rd32(c->r[R_ESP]), frames.c_str());
     }
     if (recomp_seh_raise(c, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3)))
-        return; // only the testing runtime can return from an unhandled raise
+        return; // a handler let the raise return; only the test hook returns otherwise
     LOGW("RaiseException(code=%08x flags=%08x nargs=%u args=%08x) at ESP=%08x: "
          "unhandled, aborting",
          arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), c->r[R_ESP]);
@@ -6976,6 +6994,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "SetFilePointer", 4, k_SetFilePointer},
     {"KERNEL32.dll", "GetFileSize", 2, k_GetFileSize},
     {"KERNEL32.dll", "GetFileInformationByHandle", 2, k_GetFileInformationByHandle},
+    {"KERNEL32.dll", "GetFileTime", 4, k_GetFileTime},
     {"KERNEL32.dll", "CloseHandle", 1, k_CloseHandle},
     {"KERNEL32.dll", "FlushFileBuffers", 1, k_FlushFileBuffers},
     {"KERNEL32.dll", "SetEndOfFile", 1, k_SetEndOfFile},

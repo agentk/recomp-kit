@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- `GetFileTime` (stdcall, 4 arguments): the open file's creation, access and
+  write times from the host file. Unimplemented with an unknown argument count
+  before, which left the caller's stack adjustment undone.
+- `GetModuleHandleExA` tested the wrong bit for
+  `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (`0x10`; the flag is `0x4`), so a
+  caller asking for the module containing one of its own addresses had the
+  code bytes read as a module name and the call failed. DeathSpank's lazily
+  bound imports resolve that way, and the failure threw where the runtime
+  could not resume the guest.
+- A frame-based SEH handler that answers `ExceptionContinueExecution` no
+  longer aborts the runtime. With the dispatcher's context left as captured,
+  the raising `RaiseException` returns to its caller, as on Windows: a guest
+  can swallow an exception as control flow. (Not offered for an access
+  violation, whose captured EIP is not an instruction boundary.) A handler
+  that rewrites the context resumes there instead, from the checkpoint of the
+  frame whose handler answered. A rewritten context whose frame has no live
+  checkpoint, or that is not a code address with an in-stack, in-frame ESP,
+  still aborts and says so.
 - Three USER32 entry points the front end's message-loop setup calls, each
   previously unimplemented with an unknown stdcall argument count - which
   skipped the caller's stack adjustment and silently broke the framework's

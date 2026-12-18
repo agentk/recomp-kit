@@ -10,6 +10,7 @@ void sched_atomic_unwind_to_esp(uint32_t esp);
 // kernel32.cpp (win32.h): a guest exception is dispatched holding the baton.
 uint32_t sched_free_run_leave();
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <map>
 #include <vector>
@@ -171,21 +172,104 @@ void finish_dispatch(SehDispatch *d) {
     release_dispatch(d);
 }
 
+// Run the continuation from the checkpoint of the frame whose handler answered,
+// on this dispatcher's live stack, and only then return to that checkpoint.
+void finish_landing(X86 *c, SehFrame *landing, uint32_t reg) {
+    landing->finished = true;
+    bool above = true;
+    for (size_t i = state.frames.size(); i-- > 0;) {
+        SehFrame *f = state.frames[i];
+        if (f == landing)
+            above = false;
+        if (f->cpu == c && above) {
+            state.frames.erase(state.frames.begin() + i);
+            delete f;
+        }
+    }
+    mods_hooks_unwind_to_esp(reg);
+    sched_atomic_unwind_to_esp(reg);
+    recomp_msvc_unwind_to_esp(c, reg);
+    recomp_profile_truncate(landing->profile_depth);
+    recomp_callback_truncate(landing->callback_depth);
+    state.landing = landing;
+    longjmp(landing->env, 1);
+}
+
+SehFrame *frame_for(X86 *c, uint32_t reg) {
+    for (size_t i = state.frames.size(); i-- > 0;)
+        if (state.frames[i]->cpu == c && state.frames[i]->registration == reg)
+            return state.frames[i];
+    return nullptr;
+}
+
+// The integer and control state a handler may rewrite to say where to go on.
+struct ContextState {
+    uint32_t regs[7], eip, eflags, esp;
+};
+
+ContextState context_state(uint32_t context) {
+    ContextState s;
+    const int regs[] = {R_EDI, R_ESI, R_EBX, R_EDX, R_ECX, R_EAX, R_EBP};
+    for (uint32_t i = 0; i < 7; ++i)
+        s.regs[i] = rd32(context + 0x9c + i * 4);
+    s.eip = rd32(context + 0xb8);
+    s.eflags = rd32(context + 0xc0);
+    s.esp = rd32(context + 0xc4);
+    return s;
+}
+
+bool same_state(const ContextState &a, const ContextState &b) {
+    return memcmp(&a, &b, sizeof a) == 0;
+}
+
+// A handler answered ExceptionContinueExecution after rewriting the context:
+// the thread resumes where that says, on this dispatcher's live stack, from
+// the checkpoint of the frame whose handler answered.
+[[noreturn]] void continue_execution(X86 *c, uint32_t reg, SehDispatch *d, uint32_t handler) {
+    uint32_t eip = rd32(d->context + 0xb8), esp = rd32(d->context + 0xc4);
+    uint32_t lo = rd32(c->fs_base + 8), hi = rd32(c->fs_base + 4);
+    SehFrame *landing = frame_for(c, reg);
+    if (!landing || landing->orphan || !gm_valid(eip, 1) || (esp & 3) || esp < lo || esp > hi ||
+        esp > reg)
+        invalid_chain(c, reg, eip, "ExceptionContinueExecution without a live checkpoint");
+    LOGV("SEH continue: registration=%08x handler=%08x EIP=%08x ESP=%08x", reg, handler, eip, esp);
+    const int regs[] = {R_EDI, R_ESI, R_EBX, R_EDX, R_ECX, R_EAX, R_EBP};
+    for (uint32_t i = 0; i < 7; ++i)
+        c->r[regs[i]] = rd32(d->context + 0x9c + i * 4);
+    x86_set_eflags(c, rd32(d->context + 0xc0));
+    c->r[R_ESP] = esp;
+    c->eip = eip;
+    landing->active_landing = true;
+    landing->landing_depth = recomp_callback_depth();
+    recomp_call(c, eip);
+    finish_landing(c, landing, reg);
+}
+
+// 1: ExceptionContinueSearch. CONTINUED: the handler answered
+// ExceptionContinueExecution and left the context as captured, so a raise
+// simply returns to its caller, as RaiseException does on Windows. An access
+// violation's captured EIP is not an instruction boundary to resume at, so
+// that is not offered for a fault.
+constexpr uint32_t CONTINUED = 2;
+
 uint32_t call_handler(X86 *c, uint32_t reg, SehDispatch *d) {
     uint32_t handler = rd32(reg + 4);
     if (!handler || !gm_valid(handler, 1))
         invalid_chain(c, reg, handler, "invalid handler");
     LOGV("SEH handler: registration=%08x handler=%08x flags=%08x", reg, handler,
          rd32(d->record + 4));
+    ContextState captured = context_state(d->context);
     uint32_t args[] = {d->record, reg, d->context, 0};
     recomp_msvc_seh_enter(c);
     uint32_t disposition = guest_call(c, handler, args, 4);
     recomp_msvc_seh_leave(c);
     if (disposition == 0) {
-        LOGW("ExceptionContinueExecution requested; not supported (record=%08x code=%08x "
-             "registration=%08x handler=%08x)",
-             d->record, rd32(d->record), reg, handler);
-        fatal_abort();
+        if (rd32(d->record) != 0xc0000005u && same_state(captured, context_state(d->context))) {
+            LOGV("SEH continue in place: registration=%08x handler=%08x EIP=%08x", reg, handler,
+                 captured.eip);
+            return CONTINUED;
+        }
+        continue_execution(c, reg, d, handler);
     }
     if (disposition != 1) {
         LOGW("SEH: unsupported disposition %u (record=%08x registration=%08x handler=%08x)",
@@ -361,24 +445,7 @@ void recomp_seh_intercept(X86 *c, uint32_t target) {
     // again while both dispatch walks are still live. Only a normal return
     // here has completed the establishing function's guest RET.
     recomp_call(c, target);
-    landing->finished = true;
-    bool above = true;
-    for (size_t i = state.frames.size(); i-- > 0;) {
-        SehFrame *f = state.frames[i];
-        if (f == landing)
-            above = false;
-        if (f->cpu == c && above) {
-            state.frames.erase(state.frames.begin() + i);
-            delete f;
-        }
-    }
-    mods_hooks_unwind_to_esp(reg);
-    sched_atomic_unwind_to_esp(reg);
-    recomp_msvc_unwind_to_esp(c, reg);
-    recomp_profile_truncate(landing->profile_depth);
-    recomp_callback_truncate(landing->callback_depth);
-    state.landing = landing;
-    longjmp(landing->env, 1);
+    finish_landing(c, landing, reg);
 }
 
 void recomp_seh_land(X86 *c) {
@@ -470,7 +537,11 @@ int recomp_seh_raise(X86 *c, uint32_t code, uint32_t flags, uint32_t nargs, uint
     for (uint32_t reg = chain_head(c); reg != END_CHAIN;) {
         walk.visit(c, reg, 0);
         uint32_t next = rd32(reg);
-        call_handler(c, reg, d);
+        if (call_handler(c, reg, d) == CONTINUED) {
+            *c = saved;
+            finish_dispatch(d);
+            return CONTINUED;
+        }
         reg = next;
     }
     *c = saved; // retain the original raise's registers for the existing diagnostics
@@ -509,7 +580,10 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
             invalid_chain(c, reg, target, "unwind target is absent from chain");
         walk.visit(c, reg, target);
         uint32_t next = rd32(reg);
-        call_handler(c, reg, d);
+        if (call_handler(c, reg, d) == CONTINUED) {
+            finish_dispatch(d);
+            return; // RtlUnwind returns to its caller
+        }
         wr32(c->fs_base, next);
         reg = next;
     }

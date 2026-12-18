@@ -23,7 +23,7 @@ static int checks, failures;
 
 static uint32_t seen[16], flags_seen[16], visits, unhandled;
 static uint32_t first_record, first_context, expected_esp, expected_flags;
-static uint32_t handler_search, handler_accept, handler_continue;
+static uint32_t handler_search, handler_accept, handler_continue, handler_continue_elsewhere;
 static uint32_t landing_runs, after_raise, final_esp, unwound_mod_esp;
 static X86 expected_cpu;
 static constexpr uint32_t LANDING = 0x0d02a080;
@@ -65,6 +65,28 @@ static void search(X86 *c) {
 
 static void continue_execution(X86 *c) {
     c->r[R_EAX] = 0;
+}
+
+// Answers as above but points the thread somewhere else first.
+static void continue_elsewhere(X86 *c) {
+    wr32(arg(c, 2) + 0xb8, HEAP_BASE);
+    c->r[R_EAX] = 0;
+}
+
+// An untouched context lets the raising call return, as RaiseException does
+// on Windows when a handler answers ExceptionContinueExecution.
+static void continued_raise() {
+    X86 c;
+    loader_init_context(&c);
+    c.r[R_ESP] -= 32;
+    registration(&c, c.r[R_ESP], 0xffffffff, handler_continue);
+    const uint32_t esp = c.r[R_ESP];
+    CHECK(recomp_seh_raise(&c, 0x12345678, 0, 0, 0) == 2);
+    CHECK(rd32(c.fs_base) == esp);
+    invoke(&c, "RaiseException", {0x87654321, 1, 2, esp + 16});
+    CHECK(c.r[R_ESP] == esp);
+    CHECK(rd32(c.fs_base) == esp);
+    CHECK(recomp_seh_test_frame_count(&c) == 0);
 }
 
 static void record_unhandled(X86 *c, uint32_t record, uint32_t context) {
@@ -514,8 +536,8 @@ static void fatal_case(const char *which) {
         wr32(reg, reg);
     if (!strcmp(which, "invalid"))
         wr32(c.fs_base, HEAP_BASE);
-    if (!strcmp(which, "continue"))
-        wr32(reg + 4, handler_continue);
+    if (!strcmp(which, "continue-elsewhere"))
+        wr32(reg + 4, handler_continue_elsewhere);
     if (!strcmp(which, "missing-target"))
         invoke(&c, "RtlUnwind", {reg + 12, 0, 0, 0});
     if (!strcmp(which, "missing-checkpoint")) {
@@ -658,6 +680,8 @@ int main(int argc, char **argv) {
     handler_accept = imports_alloc_trampoline("SEH.dll", "accept", accept, ARGC_CDECL);
     handler_continue =
         imports_alloc_trampoline("SEH.dll", "continue", continue_execution, ARGC_CDECL);
+    handler_continue_elsewhere =
+        imports_alloc_trampoline("SEH.dll", "continue-elsewhere", continue_elsewhere, ARGC_CDECL);
     cleanup_handler = imports_alloc_trampoline("SEH.dll", "cleanup", cleanup_accept, ARGC_CDECL);
     outer_handler = imports_alloc_trampoline("SEH.dll", "outer", outer_accept, ARGC_CDECL);
     if (diagnostic)
@@ -671,6 +695,7 @@ int main(int argc, char **argv) {
     null_call_faults();
     unwind_and_leave();
     landing();
+    continued_raise();
     adopted_landing();
     cleanup_landing(false);
     cleanup_landing(false, true);
@@ -679,8 +704,8 @@ int main(int argc, char **argv) {
     char exe[4096];
     CHECK(os_exe_path(exe, sizeof exe) == 0);
     chain_diagnostics(exe);
-    for (const char *which :
-         {"cycle", "invalid", "continue", "missing-target", "missing-checkpoint", "unhandled"}) {
+    for (const char *which : {"cycle", "invalid", "continue-elsewhere", "missing-target",
+                              "missing-checkpoint", "unhandled"}) {
         const char *args[] = {exe, which, nullptr};
         int64_t pid = 0;
         int code = -1;
