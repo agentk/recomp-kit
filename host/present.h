@@ -95,6 +95,8 @@ void host_present_point_to_game(struct HostGameRect rect, int32_t x, int32_t y, 
 // shows, after everything has been composited into the surface - and the
 // Direct3D render target as it stood at EndScene, to
 // build/recomp/live/frames/. RECOMP_HOST_DUMP_DIR moves that directory.
+// RECOMP_HOST_MAX_FPS=N paces the guest to N presents a second; unset or 0
+// leaves pacing to the swapchain and the game.
 // ---------------------------------------------------------------------------
 // 0 when dumping is off.
 uint32_t host_dump_every(void);

@@ -366,6 +366,44 @@ static void fpu_reset() {
     g_cpu.fpu_cw = 0x037f;
 }
 
+// A fullscreen device's window is the whole display (Windows sizes it so
+// whether or not the game did), and the host routes the pointer by the client
+// rectangle: DeathSpank's 640x480 placeholder took no mouse beyond 640x480
+// under its 1024x768 device. A windowed device leaves the window alone.
+static void fullscreen_window() {
+    const uint32_t wc = sc(0x2000), rect = sc(0x2400);
+    gm_zero(wc, 40);
+    wr32(wc + 4, tramp("USER32.dll", "DefWindowProcA"));
+    gm_put_str(sc(0x2800), "D9Fullscreen", 32);
+    wr32(wc + 36, sc(0x2800));
+    CHECK(call_shim(tramp("USER32.dll", "RegisterClassA"), {wc}) != 0);
+    const uint32_t hwnd = call_shim(tramp("USER32.dll", "CreateWindowExA"),
+                                    {0, sc(0x2800), sc(0x2800), 0x80000000u, 20, 30, 640, 480, 0, 0, 0, 0});
+    CHECK(hwnd != 0);
+    const auto client = [&](uint32_t w, uint32_t h) {
+        CHECK(call_shim(tramp("USER32.dll", "GetClientRect"), {hwnd, rect}) == 1);
+        return rd32(rect + 8) == w && rd32(rect + 12) == h;
+    };
+    const uint32_t p = sc(0x3000);
+    std::memset(gm_ptr(p), 0, 56);
+    wr32(p + 4, 0); // a zero size means the window's, which this device does not take
+    CHECK(call_method(factory, 16, {0, 1, hwnd, 0x20, p, sc(0x100)}) == 0);
+    const uint32_t dev = rd32(sc(0x100));
+    // The device's back buffer comes from the presentation it was made with.
+    wr32(p, 1024);
+    wr32(p + 4, 768);
+    wr32(p + 28, hwnd);
+    wr32(p + 32, 1); // windowed
+    CHECK(call_method(dev, 16, {p}) == 0 && client(640, 480));
+    wr32(p + 32, 0); // fullscreen
+    CHECK(call_method(dev, 16, {p}) == 0 && client(1024, 768));
+    wr32(p, 800);
+    wr32(p + 4, 600);
+    wr32(p + 32, 1);
+    CHECK(call_method(dev, 16, {p}) == 0 && client(1024, 768));
+    call_method(dev, 2);
+}
+
 // The getters read back what the setters recorded; a draw above
 // MaxPrimitiveCount is refused before any size arithmetic.
 static void getters_and_limits() {
@@ -507,6 +545,7 @@ int main() {
     invalid_programs();
     shader_features();
     fpu_reset();
+    fullscreen_window();
     getters_and_limits();
     resource_lifetime();
     buffer_staging();

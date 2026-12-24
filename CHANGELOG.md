@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `d3d9.dll`: a fullscreen device sizes its device window's client rectangle
+  to the back buffer on CreateDevice and Reset. Windows does this for a
+  fullscreen window whether or not the game resized it; the host routes
+  pointer input by the client rectangle, so DeathSpank, which creates a
+  640x480 window and then a 1024x768 fullscreen device, took no mouse beyond
+  640x480 in the windowed host: the menu highlighted nothing and its buttons
+  did not click. A windowed device leaves the window as the game made it.
 - The Direct3D 9 GPU renderers (Metal, Vulkan, WebGPU) bound an opaque black
   stand-in to a sampler no texture is set on. Direct3D 9 reads such a sampler
   as (0, 0, 0, 0), and DeathSpank's screen filter depends on it: it scales a
@@ -24,6 +31,10 @@
   Windows arrow cursor and reads the mouse from window messages. DeathSpank
   does, and with the pointer captured and the cursor hidden its small
   buttons could not be hit. Default 0: capture as before.
+- Windowed host: `RECOMP_HOST_MAX_FPS=N` paces the guest to N presents a
+  second. Off by default: pacing is left to the swapchain and the game, and
+  a game that relies on neither (DeathSpank through MoltenVK: about 2,400
+  frames a second, vsync or not) runs its per-frame logic that fast.
 - `dsound.dll` answers the exports FMOD Ex looks up by name before it will
   use a DirectSound output: `DirectSoundCreate8`, `DirectSoundEnumerateW`/`A`
   (one device, the default one, with a pointer to its GUID - FMOD drops a

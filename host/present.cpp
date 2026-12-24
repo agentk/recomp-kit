@@ -158,6 +158,25 @@ extern "C" void host_set_display_mode(int w, int h, int bpp) {
 // Frame sealing separately publishes the complete immutable scene/UI work to the presenter.
 extern "C" void host_present(const void *pixels, int w, int h, int bpp, const uint32_t *palette,
                              int pitch) {
+    // RECOMP_HOST_MAX_FPS=N paces the guest to N presents a second. Unset or 0
+    // (the default) leaves pacing to the swapchain and the game; a game that
+    // relies on neither runs its frame logic as fast as the host can present.
+    static int max_fps = -1;
+    static double interval = 0.0;
+    static double last_present = 0.0;
+    if (max_fps < 0) {
+        const char *e = recomp_env("HOST_MAX_FPS");
+        max_fps = e ? atoi(e) : 0;
+        interval = max_fps > 0 ? 1.0 / max_fps : 0.0;
+    }
+    if (max_fps > 0) {
+        const double due = last_present + interval;
+        double left;
+        while ((left = due - now_seconds()) > 0.0)
+            os_sleep_us(uint64_t(left * 1e6));
+        last_present = now_seconds();
+    }
+
     host_d3d_note_presented();
     {
         ReportLock held;

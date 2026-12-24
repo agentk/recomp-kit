@@ -405,6 +405,18 @@ void D9_GetAdapterMonitor(X86 *c) {
     set_eax(c, 1); // a non-null HMONITOR
 }
 
+// A fullscreen device owns the whole display: Windows sizes its window to the
+// screen whether or not the game ever did, so a game that creates a small
+// placeholder window and then goes fullscreen (DeathSpank: 640x480, then a
+// 1024x768 device) still has every screen point inside its window. The host
+// routes pointer input by the window's client rectangle, so without this the
+// part of the frame beyond the placeholder took no mouse at all. D3DPRESENT_
+// PARAMETERS_8 keeps Windowed at 28, _9 at 32.
+static void fit_fullscreen_window(ComObj *dev, uint32_t present, bool version8) {
+    if (present && !rd32(present + (version8 ? 28 : 32)) && dev->hwnd && dev->width && dev->height)
+        host_set_client_size(dev->hwnd, (int32_t)dev->width, (int32_t)dev->height);
+}
+
 void D9_CreateDevice(X86 *c) {
     ComObj *d3d = this_d3d9(c);
     uint32_t present = arg(c, 5), out = arg(c, 6);
@@ -470,6 +482,7 @@ void D9_CreateDevice(X86 *c) {
             pl.states_changed();
         }
     }
+    fit_fullscreen_window(dev, present, version8);
     LOGW("d3d9: CreateDevice %ux%u, window %08x, %s renderer", dev->width, dev->height, dev->hwnd,
          host_d9_active() ? "GPU" : "CPU");
     com_out_ptr(out, view);
@@ -981,6 +994,7 @@ void Dev_Reset(X86 *c) {
         pl.states_changed();
     } else
         bind_depth_stencil(dev, nullptr);
+    fit_fullscreen_window(dev, present, version8);
     LOGW("d3d9: Reset to %ux%u", dev->width, dev->height);
     com_ret(c, D3D_OK9);
 }
