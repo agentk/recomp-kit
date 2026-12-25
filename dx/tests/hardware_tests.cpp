@@ -44,6 +44,9 @@ int main() {
     CHECK(rd32(sc(0)) == RECOMP_DESKTOP_WIDTH && rd32(sc(4)) == RECOMP_DESKTOP_HEIGHT);
     CHECK(call_shim(tramp("user32.dll", "GetSystemMetrics"), {0}) == RECOMP_DESKTOP_WIDTH);
     CHECK(call_shim(tramp("user32.dll", "GetSystemMetrics"), {1}) == RECOMP_DESKTOP_HEIGHT);
+    // The buttons are not swapped. DeathSpank routes left and right by this
+    // answer, and with it set its menus took a click on the right button only.
+    CHECK(call_shim(tramp("user32.dll", "GetSystemMetrics"), {23}) == 0);
     CHECK(call_method(factory, 5, {0, 0, sc(0)}) == 0);
     CHECK(gm_str(sc(512)) == RECOMP_ADAPTER_DESCRIPTION);
     CHECK(rd32(sc(1064)) == RECOMP_ADAPTER_VENDOR_ID);

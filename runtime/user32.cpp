@@ -1397,13 +1397,15 @@ void u_GetSystemMetrics(X86 *c) {
         break;
     case 19:
     case 22:
-    case 23:
     case 41:
     case 42:
     case 44:
     case 63:
     case 74:
         v = 1;
+        break;
+    case 23: // SM_SWAPBUTTON: the host hands buttons over as they are pressed
+        v = 0;
         break;
     case 28:
         v = 112;

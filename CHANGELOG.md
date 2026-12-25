@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `user32.dll`: `GetSystemMetrics(SM_SWAPBUTTON)` answers 0. It answered 1,
+  so a game that routes the mouse buttons by it believed they were swapped:
+  DeathSpank's menus took a click on the right button only, and a left click
+  did nothing. A test pins it.
 - `d3d9.dll`: a fullscreen device sizes its device window's client rectangle
   to the back buffer on CreateDevice and Reset. Windows does this for a
   fullscreen window whether or not the game resized it; the host routes
