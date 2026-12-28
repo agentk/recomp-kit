@@ -21,6 +21,10 @@ add_custom_command(
   COMMENT "Embedding the bundled fonts"
   VERBATIM)
 list(APPEND POP_RUNTIME_SOURCES ${POP_BUNDLED_FONTS_CPP})
+# The standalone launcher tests need the font renderer without a guest runtime.
+if(NOT IOS AND NOT ANDROID)
+  add_library(launcher_test_fonts STATIC EXCLUDE_FROM_ALL gdi32_truetype.cpp ${POP_BUNDLED_FONTS_CPP})
+endif()
 
 add_library(recomp_runtime OBJECT ${POP_RUNTIME_SOURCES})
 target_include_directories(recomp_runtime PUBLIC ${POP_ROOT} ${CMAKE_CURRENT_SOURCE_DIR})

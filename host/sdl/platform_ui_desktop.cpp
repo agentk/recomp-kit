@@ -6,6 +6,8 @@
 
 #ifdef __ANDROID__
 #include "../audio.h"
+#include "../boot.h"
+#include "../../platform/os.h"
 #include "../present.h"
 #include <android/log.h>
 #include <jni.h>
@@ -70,11 +72,33 @@ void redirect_stdio_to_logcat() {
     dup2(fds[1], STDOUT_FILENO);
     dup2(fds[1], STDERR_FILENO);
     close(fds[1]);
-    std::thread([fd = fds[0]]() {
+    // Keep the latest two sessions for context. The crash record goes to a
+    // separate descriptor synchronously, since this reader can lose its tail.
+    std::string log;
+    const char *root = SDL_GetAndroidExternalStoragePath();
+    if (root && *root) {
+        const std::string dir = std::string(root) + "/logs";
+        os_mkdir(dir.c_str());
+        log = dir + "/session.log";
+        os_rename(log.c_str(), (dir + "/previous.log").c_str());
+        boot_open_crash_log((dir + "/crash.log").c_str());
+    }
+    std::thread([fd = fds[0], log]() {
+        int out = log.empty() ? -1 : os_fd_open(log.c_str(), OS_O_CREAT | OS_O_WRONLY | OS_O_TRUNC);
+        size_t written = 0;
         std::string line;
         char buf[1024];
         ssize_t n;
-        while ((n = read(fd, buf, sizeof buf)) > 0)
+        while ((n = read(fd, buf, sizeof buf)) > 0) {
+            if (out >= 0) {
+                if (written >= 2 * 1024 * 1024) {
+                    os_fd_truncate(out, 0);
+                    os_fd_seek(out, 0, OS_SEEK_SET);
+                    written = 0;
+                }
+                os_fd_write(out, buf, size_t(n));
+                written += size_t(n);
+            }
             for (ssize_t i = 0; i < n; ++i) {
                 if (buf[i] == '\n') {
                     __android_log_write(ANDROID_LOG_INFO, "recomp", line.c_str());
@@ -82,6 +106,9 @@ void redirect_stdio_to_logcat() {
                 } else
                     line.push_back(buf[i]);
             }
+        }
+        if (out >= 0)
+            os_fd_close(out);
     }).detach();
 }
 } // namespace
@@ -235,7 +262,10 @@ void platform_ui_process_exit(int code) {
     // main has called SDL_Quit and destroyed its window. End the process:
     // minimizing here would leave a dead game in the activity's task.
     SDL_Log("[android] the game exited (%d); ending the app", code);
-    exit(code);
+    // SDL and the guest have already shut down. exit() runs static destructors
+    // while Android and driver workers still use their process-wide mutexes.
+    fflush(nullptr);
+    os_exit_immediately(code);
 #else
     (void)code;
     // main() returns; the process ends the ordinary way.

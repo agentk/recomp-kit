@@ -49,6 +49,24 @@ public class RecompActivity extends SDLActivity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused)
+            return;
+        // Restore immersive mode after SDL window setup and the document picker.
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController bars = getWindow().getInsetsController();
+            if (bars != null) {
+                bars.setSystemBarsBehavior(android.view.WindowInsetsController
+                        .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                bars.hide(android.view.WindowInsets.Type.systemBars());
+            }
+        } else {
+            SDLActivity.setWindowStyle(true);
+        }
+    }
+
+    @Override
     protected void onCreate(android.os.Bundle savedInstanceState) {
         // The manifest allows any orientation (phones rotate live to
         // portrait for the touch controls; tablets stay landscape). SDL sets

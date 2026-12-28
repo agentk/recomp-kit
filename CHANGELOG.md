@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Android exits after explicit shutdown without running static destructors
+  against active worker threads. Runtime faults and the two most recent
+  sessions are logged in the app's external files directory under `logs/`.
+  Keep the game fullscreen across launcher and document picker transitions.
+- The launcher renders antialiased Open Sans and measures proportional
+  text when wrapping paths and fitting labels.
+
 - Android Vulkan now enables the Android surface extension. The launcher
   recreates its swapchain after returning from the document picker.
   Native pad enumeration includes the built-in touch pad on mobile.

@@ -20,6 +20,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
+// Pre-open before boot_run. The fault handler cannot allocate or open files.
+void boot_open_crash_log(const char *path);
+
 struct BootOptions {
     // Image to load. Null means RECOMP_EXE, then the loader's default.
     const char *exe = nullptr;

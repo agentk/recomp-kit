@@ -736,8 +736,21 @@ void test_ui_mobile() {
 void test_ui_text_fits() {
     // Paths wrap after a slash, not inside a folder name.
     const std::vector<std::string> lines =
-        Canvas::wrap("/Users/player/Documents/profile", 12 * 6, 1);
+        Canvas::wrap("/Users/player/Documents/profile", Canvas::text_width("Documents/", 4), 4);
     CHECK((lines == std::vector<std::string>{"/Users/", "player/", "Documents/", "profile"}));
+
+    CHECK(Canvas::text_width("iii", 4) < Canvas::text_width("WWW", 4));
+    Canvas sample;
+    sample.resize(500, 60, false);
+    sample.clear({0, 0, 0, 255});
+    CHECK(sample.text(0, 0, "Import game ZIP", 5, {255, 255, 255, 255}) ==
+          Canvas::text_width("Import game ZIP", 5));
+    bool antialiased = false;
+    for (int i = 0; i < sample.width() * sample.height(); ++i) {
+        const auto red = sample.pixels()[i * 4];
+        antialiased |= red > 0 && red < 255;
+    }
+    CHECK(antialiased);
 
     // A long title keeps the right margin clear, at any width.
     Spec s = spec();

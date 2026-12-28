@@ -363,10 +363,17 @@ bool same_text(const char *a, const char *b) {
     return *a == *b;
 }
 
+// Set up once before installing the handlers. Keep this descriptor until
+// process exit, including faults after the game thread has finished.
+int crash_fd = -1;
+char crash_header[96] = {};
+
 void sig_write(const char *s_) {
     size_t n = 0;
     while (s_[n])
         ++n;
+    if (crash_fd >= 0)
+        os_fd_write(crash_fd, s_, n);
     os_write_stderr_raw(s_, n);
 }
 
@@ -396,6 +403,7 @@ void sig_write_u32(uint32_t v) {
 void fault_handler(const char *name) {
     // guest_current_context() reads only thread-local state and a vector that
     // is never resized while guest code runs, so it is safe to ask here.
+    sig_write(crash_header);
     X86 *c = guest_current_context();
     sig_write("\n[host] ");
     sig_write(name);
@@ -459,6 +467,24 @@ void load_extra_code() {
             break;
         at = sep + 1;
     }
+}
+
+void boot_open_crash_log(const char *path) {
+    if (crash_fd >= 0)
+        return;
+    crash_fd = os_fd_open(path, OS_O_CREAT | OS_O_WRONLY);
+    if (crash_fd < 0) {
+        fprintf(stderr, "[host] cannot open crash log %s\n", path);
+        return;
+    }
+    // Keep previous faults across successful relaunches. Bound growth on disk.
+    if (os_fd_seek(crash_fd, 0, OS_SEEK_END) > 256 * 1024) {
+        os_fd_truncate(crash_fd, 0);
+        os_fd_seek(crash_fd, 0, OS_SEEK_SET);
+    }
+    snprintf(crash_header, sizeof crash_header, "\n[host] session started (Unix seconds) %llu",
+             static_cast<unsigned long long>(os_wall_time_us() / 1000000));
+    fprintf(stderr, "%s\n", crash_header);
 }
 
 bool boot_load(const BootOptions &opts) {

@@ -1550,7 +1550,10 @@ void fit_borderless_window() {
 // window events; another setting can supersede it meanwhile.
 void apply_window_mode() {
     int request = host_display_take_window();
-    if (request >= 0)
+    // Mobile owns a fullscreen surface even when the desktop profile is windowed.
+    if (platform_ui_touch_device())
+        g_wanted_window_mode = 2;
+    else if (request >= 0)
         g_wanted_window_mode = request;
     if (!g_window || g_fullscreen_transition)
         return;

@@ -1,5 +1,5 @@
 // launcher_canvas.h - a CPU canvas the launcher draws on: filled rectangles
-// and the kit's 6x8 font at integer sizes. Pixels are BGRA or RGBA to match
+// and antialiased Open Sans text. Pixels are BGRA or RGBA to match
 // the drawable the canvas is copied to.
 #pragma once
 #include <cstdint>
@@ -34,12 +34,10 @@ class Canvas {
     void clear(Color c);
     void fill(Rect r, Color c);
     void frame(Rect r, int thickness, Color c);
-    // Text at `size` pixels per font pixel; returns the width drawn. Characters
+    // Text in an eight-unit line box. Returns the proportional advance. Characters
     // outside ASCII 32-126 draw as '?'.
     int text(int x, int y, const std::string &s, int size, Color c);
-    static int text_width(const std::string &s, int size) {
-        return int(s.size()) * 6 * size;
-    }
+    static int text_width(const std::string &s, int size);
     static int text_height(int size) {
         return 8 * size;
     }
@@ -53,8 +51,5 @@ class Canvas {
     bool bgra_ = true;
     std::vector<uint8_t> px_;
 };
-
-// The glyph table the settings page uses (mods/font6x8.cpp).
-const uint8_t *font_glyph(char c);
 
 } // namespace launcher

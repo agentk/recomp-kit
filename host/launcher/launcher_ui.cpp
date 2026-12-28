@@ -83,6 +83,20 @@ std::string shorten(const std::string &s, size_t max) {
         return s;
     return "..." + s.substr(s.size() - (max - 3));
 }
+std::string fit_text(const std::string &s, int width, int size, bool keep_end = true) {
+    if (Canvas::text_width(s, size) <= width)
+        return s;
+    std::string result = "...";
+    if (Canvas::text_width(result, size) > width)
+        return {};
+    for (size_t i = 0; i < s.size(); ++i) {
+        auto next = keep_end ? "..." + s.substr(s.size() - i - 1) : s.substr(0, i + 1) + "...";
+        if (Canvas::text_width(next, size) > width)
+            break;
+        result = next;
+    }
+    return result;
+}
 } // namespace
 
 Launcher::Launcher(const Spec &spec, Platform &platform)
@@ -686,10 +700,7 @@ void Launcher::draw(Canvas &c, int s) {
     int ts = 3 * s;
     while (ts > 2 * s && Canvas::text_width(spec_.title, ts) > w - 2 * margin)
         --ts;
-    std::string title = spec_.title;
-    const size_t fits = size_t(std::max(4, (w - 2 * margin) / (6 * ts)));
-    if (title.size() > fits)
-        title = title.substr(0, fits - 3) + "...";
+    const auto title = fit_text(spec_.title, w - 2 * margin, ts, false);
     c.text(margin, y, title, ts, kText);
     y += Canvas::text_height(ts) + 8 * s;
 
@@ -755,7 +766,7 @@ void Launcher::draw(Canvas &c, int s) {
                                    human_bytes(p.bytes_done) + " of " + human_bytes(p.bytes_total);
         c.text(px, py, counts, 2 * s, kDim);
         py += Canvas::text_height(2 * s) + 6 * s;
-        c.text(px, py, shorten(p.current, size_t(pw / (12 * s))), 2 * s, kDim);
+        c.text(px, py, fit_text(p.current, pw, 2 * s), 2 * s, kDim);
         py += Canvas::text_height(2 * s) + 6 * s;
         py += c.paragraph(
             px, py, pw,
@@ -793,7 +804,7 @@ void Launcher::draw(Canvas &c, int s) {
                                                          : kButton);
         if (focused && !info_.touch)
             c.frame(b.rect, std::max(1, s), kFocus);
-        const std::string label = shorten(b.label, size_t(b.rect.w / (12 * s)));
+        const std::string label = fit_text(b.label, b.rect.w - 8 * s, 2 * s);
         const int tw = Canvas::text_width(label, 2 * s);
         c.text(b.rect.x + (b.rect.w - tw) / 2,
                b.rect.y + (b.rect.h - Canvas::text_height(2 * s)) / 2, label, 2 * s,
@@ -802,7 +813,7 @@ void Launcher::draw(Canvas &c, int s) {
     const std::string hint = info_.touch
                                  ? "Tap a button."
                                  : "Arrows or D-pad: choose   Enter or A: select   Esc or B: back";
-    c.text(margin, c.height() - 12 * s, shorten(hint, size_t((w - 2 * margin) / (6 * s))), s, kDim);
+    c.text(margin, c.height() - 12 * s, fit_text(hint, w - 2 * margin, s), s, kDim);
 }
 
 } // namespace launcher
