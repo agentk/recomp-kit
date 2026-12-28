@@ -6,13 +6,10 @@
 // each one's DeviceID for the VID and PID a joystick's instance GUID names; an
 // ID carrying "IG_" is an XInput pad, which the game then leaves to XInput.
 //
-// The enumerator answers with no rows. This host has no PnP entities to
-// describe, which says the kit's own pad is not one of the game's XInput
-// devices: the answer a pad the game is meant to read through DirectInput
-// gets. Nothing is returned then, so the rows are never asked for.
-//
-// Object model: K_WBEM is all three objects, one view each. The vtable slot
-// orders and argument counts follow wbemcli.h.
+// If the same attached pad is served through both APIs, expose a single
+// PnP row matching its DirectInput product so the guest can use XInput.
+#include "dinput_joystick.h"
+#include <cstdio>
 #include "com.h"
 #include "dx.h"
 #include "../runtime/imports.h"
@@ -78,7 +75,7 @@ uint32_t hand_out(ComIface iface, uint32_t out) {
 
 // ConnectServer(this, NetworkResource, User, Password, Locale, SecurityFlags,
 // Authority, Context, ppNamespace): services over whatever namespace was
-// named. There is nothing in any of them.
+// named.
 void WbemLocator_ConnectServer(X86 *c) {
     const uint32_t out = arg(c, 8);
     if (out && gm_valid(out, 4))
@@ -91,9 +88,8 @@ void WbemLocator_ConnectServer(X86 *c) {
 }
 
 // CreateInstanceEnum(this, Class, Flags, Context, ppEnum) and ExecQuery(this,
-// QueryLanguage, Query, Flags, Context, ppEnum): a class has no instances
-// here and a query matches nothing, and both end in the same enumeration,
-// handed out through their last argument.
+// QueryLanguage, Query, Flags, Context, ppEnum) both return enumerators.
+// Only a direct request for Win32_PNPEntity can yield the shared pad.
 void hand_out_enumeration(X86 *c, int out_index) {
     const uint32_t out = arg(c, out_index);
     if (out && gm_valid(out, 4))
@@ -102,7 +98,12 @@ void hand_out_enumeration(X86 *c, int out_index) {
         com_ret(c, E_FAIL);
         return;
     }
-    com_ret(c, hand_out(IF_WBEM_ENUMERATOR, out));
+    uint32_t hr = hand_out(IF_WBEM_ENUMERATOR, out);
+    if (hr == S_OK && out_index == 4 && arg(c, 1) && gm_wstr(arg(c, 1), 64) == "Win32_PNPEntity" &&
+        joy_served() && (host_pad_native_apis() & 2) && host_pad_attached()) {
+        com_this(rd32(out))->wbem_pad = true;
+    }
+    com_ret(c, hr);
 }
 
 void WbemServices_CreateInstanceEnum(X86 *c) {
@@ -113,44 +114,91 @@ void WbemServices_ExecQuery(X86 *c) {
     hand_out_enumeration(c, 5);
 }
 
-// Next(this, Timeout, Count, Objects, Returned): no rows were ever selected,
-// so none is fetched and the status is the end of the enumeration.
+// One virtual device. A short batch still returns its row with WBEM_S_FALSE.
 void WbemEnumerator_Next(X86 *c) {
-    const uint32_t returned = arg(c, 4);
-    if (!com_this_arg(c, IF_WBEM_ENUMERATOR)) {
-        com_ret(c, E_FAIL);
-        return;
-    }
-    if (returned && gm_valid(returned, 4))
-        wr32(returned, 0);
-    com_ret(c, WBEM_S_FALSE);
+    auto *o = com_this_arg(c, IF_WBEM_ENUMERATOR);
+    uint32_t count = arg(c, 2), objects = arg(c, 3), returned = arg(c, 4);
+    if (!o || !returned || !gm_valid(returned, 4))
+        return com_ret(c, E_POINTER);
+    wr32(returned, 0);
+    if (!count)
+        return com_ret(c, S_OK);
+    if (!o->wbem_pad || o->wbem_consumed)
+        return com_ret(c, WBEM_S_FALSE);
+    uint32_t hr = hand_out(IF_WBEM_OBJECT, objects);
+    if (hr != S_OK)
+        return com_ret(c, hr);
+    o->wbem_consumed = true;
+    wr32(returned, 1);
+    com_ret(c, count == 1 ? S_OK : WBEM_S_FALSE);
 }
 
 void WbemEnumerator_Reset(X86 *c) {
-    if (com_this_arg(c, IF_WBEM_ENUMERATOR))
-        com_ret(c, S_OK);
-    else
-        com_ret(c, E_FAIL);
+    auto *o = com_this_arg(c, IF_WBEM_ENUMERATOR);
+    if (o)
+        o->wbem_consumed = false;
+    com_ret(c, o ? S_OK : E_FAIL);
 }
 
 void WbemEnumerator_Skip(X86 *c) {
-    if (com_this_arg(c, IF_WBEM_ENUMERATOR))
-        com_ret(c, WBEM_S_FALSE); // nothing to skip over
-    else
-        com_ret(c, E_FAIL);
+    auto *o = com_this_arg(c, IF_WBEM_ENUMERATOR);
+    if (!o)
+        return com_ret(c, E_FAIL);
+    uint32_t count = arg(c, 2);
+    bool available = o->wbem_pad && !o->wbem_consumed;
+    if (count)
+        o->wbem_consumed = true;
+    com_ret(c, count <= uint32_t(available) ? S_OK : WBEM_S_FALSE);
 }
 
-// Clone(this, ppEnum): the same enumeration, which here is another empty one.
 void WbemEnumerator_Clone(X86 *c) {
-    const uint32_t out = arg(c, 1);
-    if (out && gm_valid(out, 4))
-        wr32(out, 0);
-    if (!com_this_arg(c, IF_WBEM_ENUMERATOR)) {
-        com_ret(c, E_FAIL);
-        return;
+    auto *o = com_this_arg(c, IF_WBEM_ENUMERATOR);
+    if (!o)
+        return com_ret(c, E_FAIL);
+    uint32_t out = arg(c, 1);
+    uint32_t hr = hand_out(IF_WBEM_ENUMERATOR, out);
+    if (hr == S_OK) {
+        auto *copy = com_this(rd32(out));
+        copy->wbem_pad = o->wbem_pad;
+        copy->wbem_consumed = o->wbem_consumed;
     }
-    com_ret(c, hand_out(IF_WBEM_ENUMERATOR, out));
+    com_ret(c, hr);
 }
+
+// IWbemClassObject::Get(DeviceID) returns a VARIANT owning a BSTR.
+void WbemObject_Get(X86 *c) {
+    uint32_t out = arg(c, 3), type = arg(c, 4), flavor = arg(c, 5);
+    if (!com_this_arg(c, IF_WBEM_OBJECT) || !arg(c, 1) || gm_wstr(arg(c, 1), 64) != "DeviceID")
+        return com_ret(c, 0x80041002u);
+    if (!out || !gm_valid(out, 16) || (type && !gm_valid(type, 4)) ||
+        (flavor && !gm_valid(flavor, 4)))
+        return com_ret(c, E_POINTER);
+    const auto *g = GUID_RecompPadProduct_;
+    char id[64];
+    unsigned len =
+        snprintf(id, sizeof id, "USB\\VID_%02X%02X&PID_%02X%02X&IG_00\\0", g[1], g[0], g[3], g[2]);
+    uint32_t b = heap_alloc(6 + 2 * len, true);
+    if (!b)
+        return com_ret(c, E_OUTOFMEMORY);
+    wr32(b, 2 * len);
+    di_put_wide(b + 4, id, len + 1);
+    gm_zero(out, 16);
+    wr16(out, 8);
+    wr32(out + 8, b + 4);
+    if (type)
+        wr32(type, 8);
+    if (flavor)
+        wr32(flavor, 0);
+    com_ret(c, S_OK);
+}
+
+const ComMethod g_wbem_object[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"GetQualifierSet", 2, com_stub_notimpl},
+    {"Get", 6, WbemObject_Get},
+};
 
 const ComMethod g_wbem_locator[] = {
     {"QueryInterface", 3, com_QueryInterface},
@@ -216,6 +264,9 @@ void wmi_register() {
     com_define(IF_WBEM_ENUMERATOR, "fastprox.dll", "IEnumWbemClassObject", g_wbem_enumerator,
                std::size(g_wbem_enumerator));
 
+    com_define(IF_WBEM_OBJECT, "fastprox.dll", "IWbemClassObject", g_wbem_object,
+               std::size(g_wbem_object));
+    com_bind(IF_WBEM_OBJECT, K_WBEM);
     com_bind(IF_WBEM_LOCATOR, K_WBEM);
     com_bind(IF_WBEM_SERVICES, K_WBEM);
     com_bind(IF_WBEM_ENUMERATOR, K_WBEM);

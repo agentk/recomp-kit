@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The SDL host checks for controllers before guest startup. When an
+  attached native pad serves both DirectInput and XInput, the WMI
+  Win32_PNPEntity enumeration identifies their shared device. A smoke
+  script starting with a pad event now models a controller at startup.
+
 - Games can list Windows virtual keys in `[hooks] no_repeat_vks` to
   suppress SDL auto-repeat for held controls. Other keys keep repeating.
 

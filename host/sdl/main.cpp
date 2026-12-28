@@ -2179,6 +2179,8 @@ int main(int argc, char **argv) {
         options.close_unwind_grace = 25.0;
     options.close_watchdog_grace = 30.0;
 
+    // Games can enumerate native controllers before the first event pump.
+    controls::gamepad_poll();
     if (!boot_load(options)) {
         host_present_stop();
         fprintf(stderr, RECOMP_APP_NAME ": %s\n", loader_error());

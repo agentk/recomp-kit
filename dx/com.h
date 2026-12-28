@@ -160,6 +160,7 @@ enum ComIface : uint16_t {
     // Windows Management Instrumentation (wmi.cpp)
     IF_WBEM_LOCATOR,    // IWbemLocator
     IF_WBEM_SERVICES,   // IWbemServices
+    IF_WBEM_OBJECT,     // IWbemClassObject
     IF_WBEM_ENUMERATOR, // IEnumWbemClassObject
     IF_COUNT
 };
@@ -264,6 +265,7 @@ struct ComObj {
     // to return the same pointer for the lifetime of the object, so this is
     // fixed on first use and never revised when a lower-numbered view appears.
     uint32_t identity = 0;
+    bool wbem_pad = false, wbem_consumed = false;
 
     // The shader-era Direct3D objects keep the API version on every child,
     // so a resource's GetDevice/GetContainer returns the caller's ABI.

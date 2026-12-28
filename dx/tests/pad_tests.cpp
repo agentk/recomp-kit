@@ -1127,6 +1127,59 @@ static void test_keyboard_objects() {
     CHECK_EQ(g_kobj_calls, 3u);
 }
 
+// The PnP product key must match DirectInput Data1 for the Windows
+// XInput detection algorithm. A generic joystick must not match.
+static void test_pad_wmi() {
+    pad_reset();
+    g_attached_only = true;
+    uint32_t services = com_view(com_new(K_WBEM), IF_WBEM_SERVICES);
+    CHECK(services);
+    if (!services)
+        return;
+    di_put_wide(sc(0x100), "Win32_PNPEntity", 32);
+    di_put_wide(sc(0x180), "DeviceID", 32);
+    for (int apis : {1, 2, 3})
+        for (bool attached : {false, true}) {
+            g_pad_apis = apis;
+            g_attached = attached;
+            CHECK_EQ(call_method(services, 18, {sc(0x100), 0, 0, sc(0)}), S_OK);
+            uint32_t e = rd32(sc(0));
+            if (!e) {
+                CHECK(e);
+                return;
+            }
+            CHECK_EQ(call_method(e, 4, {10000, 20, sc(4), sc(8)}), S_FALSE);
+            bool present = attached && apis == 3;
+            CHECK_EQ(rd32(sc(8)), present ? 1u : 0u);
+            if (present && rd32(sc(8))) {
+                uint32_t row = rd32(sc(4)), v = sc(0x200);
+                CHECK_EQ(call_method(row, 4, {sc(0x180), 0, v, 0, 0}), S_OK);
+                CHECK_EQ(rd16(v), 8u);
+                uint32_t text = rd32(v + 8);
+                CHECK(text != 0);
+                if (text) {
+                    auto id = gm_wstr(text);
+                    CHECK(id.find("VID_4D50&PID_5243&IG_") != std::string::npos);
+                    CHECK_EQ(rd32(text - 4), id.size() * 2);
+                    heap_free(text - 4);
+                }
+                call_method(row, 2);
+                CHECK_EQ(call_method(e, 4, {0, 1, sc(4), sc(8)}), S_FALSE);
+                CHECK_EQ(rd32(sc(8)), 0u);
+                CHECK_EQ(call_method(e, 3), S_OK);
+                CHECK_EQ(call_method(e, 7, {sc(12)}), S_OK);
+                uint32_t copy = rd32(sc(12));
+                CHECK_EQ(call_method(copy, 6, {0, 1}), S_OK);
+                CHECK_EQ(call_method(copy, 6, {0, 1}), S_FALSE);
+                CHECK_EQ(call_method(e, 6, {0, 1}), S_OK);
+                call_method(copy, 2);
+            }
+            call_method(e, 2);
+        }
+    call_method(services, 2);
+    pad_reset();
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     mem_init();
@@ -1154,6 +1207,7 @@ int main() {
         {"joystick buffered data", test_joy_device_data},
         {"joystick custom format", test_joy_custom_format},
         {"xinput", test_xinput},
+        {"WMI shared pad", test_pad_wmi},
     };
     for (const auto &t : tests) {
         int before = g_failures;

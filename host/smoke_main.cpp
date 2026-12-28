@@ -2558,6 +2558,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "smoke: %s: %s\n", script_path, error);
         return 2;
     }
+    // A leading pad step models hardware present during device enumeration.
+    if (g_step_count && g_steps[0].op == HOST_SCRIPT_PAD)
+        controls::vpad().set_controller_connected(true);
     printf("[smoke] %s: %d steps\n", script_path, g_step_count);
 
     {
