@@ -79,6 +79,14 @@ std::vector<const RecompModule *> &modules() {
     return v;
 }
 int32_t module_index(const RecompModule *m, uint32_t target) {
+    // Auxiliary DLL calls revisit a small set of entry points. Cache only
+    // the immutable index, never the hook decision. A collision in another
+    // thread can evict a hit but cannot pair a target with the wrong index.
+    static uint32_t cache[4096];
+    uint32_t &slot = cache[(target * 2654435761u) >> 20];
+    const uint32_t cached = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+    if (cached < m->func_count && m->func_addrs[cached] == target)
+        return (int32_t)cached;
     uint32_t lo = 0, hi = m->func_count;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
@@ -87,7 +95,10 @@ int32_t module_index(const RecompModule *m, uint32_t target) {
         else
             hi = mid;
     }
-    return (lo < m->func_count && m->func_addrs[lo] == target) ? (int32_t)lo : -1;
+    if (lo == m->func_count || m->func_addrs[lo] != target)
+        return -1;
+    __atomic_store_n(&slot, lo, __ATOMIC_RELAXED);
+    return (int32_t)lo;
 }
 } // namespace
 

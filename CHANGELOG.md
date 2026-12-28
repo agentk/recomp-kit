@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Cache auxiliary DLL entry indices across repeated calls. Dispatch still
+  checks the target address and the current hook on every hit.
+
 - Android includes frame pacing statistics in the session log by default.
   Set `RECOMP_PACING_LOG=0` to disable them. Native hooks can now try and
   release guest critical sections through the runtime.

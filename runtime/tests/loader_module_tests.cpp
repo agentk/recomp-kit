@@ -153,6 +153,15 @@ int main() {
                                         functions,     hooks,  hooked,          nullptr,   0,
                                         nullptr};
     recomp_module_register(&module);
+    // Cache the entry, then install and remove a hook on its warm dispatch path.
+    CHECK(recomp_module_lookup(addresses[1]) == 1);
+    CHECK(recomp_module_lookup(addresses[1] + 1) == -1);
+    X86 probe{};
+    hooks[1] = [](X86 *ctx, uint32_t i) { ctx->r[R_EAX] = i + 10; };
+    hooked[1] = 1;
+    CHECK(recomp_module_call(&probe, addresses[1]) == 1 && probe.r[R_EAX] == 11);
+    hooked[1] = 0;
+    hooks[1] = nullptr;
     X86 c;
     loader_init_context(&c);
     const uint32_t s = heap_alloc(512, true);
