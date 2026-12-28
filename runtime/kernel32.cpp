@@ -2543,6 +2543,9 @@ ProfileSlot *sched_current_holder_slot() {
     g_sched_m.unlock();
     return slot;
 }
+bool sched_can_sleep() {
+    return !t_free_run && !t_atomic && sched_holds_baton();
+}
 bool sched_is_guest_thread() {
     return t_is_guest;
 }

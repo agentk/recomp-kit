@@ -158,6 +158,7 @@ extern "C" void host_set_display_mode(int w, int h, int bpp) {
 // Frame sealing separately publishes the complete immutable scene/UI work to the presenter.
 extern "C" void host_present(const void *pixels, int w, int h, int bpp, const uint32_t *palette,
                              int pitch) {
+    // Pixel-less GPU D3D9 is paced separately after seal.
     // RECOMP_HOST_MAX_FPS=N paces the guest to N presents a second. Unset or 0
     // (the default) leaves pacing to the swapchain and the game; a game that
     // relies on neither runs its frame logic as fast as the host can present.
@@ -169,7 +170,7 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
         max_fps = e ? atoi(e) : 0;
         interval = max_fps > 0 ? 1.0 / max_fps : 0.0;
     }
-    if (max_fps > 0) {
+    if (pixels && max_fps > 0) {
         const double due = last_present + interval;
         double left;
         while ((left = due - now_seconds()) > 0.0)

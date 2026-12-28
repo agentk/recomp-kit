@@ -1929,6 +1929,29 @@ int web_main(int argc, char **argv) {
 } // namespace
 #endif
 
+// Native D3D9 can produce hundreds of frames per second even with a
+// synced display. Sleep on the guest scheduler so loaders can make progress.
+static void pace_d3d9() {
+    static const int fps = [] {
+        const char *value = recomp_env("HOST_MAX_FPS");
+        return value ? atoi(value) : 60;
+    }();
+    if (fps <= 0 || !sched_can_sleep())
+        return;
+    static thread_local double deadline = 0;
+    const double now = double(os_monotonic_ns()) / 1e9;
+    const double period = 1.0 / fps;
+    if (deadline <= now)
+        deadline = now;
+    else {
+        const auto ms = uint32_t((deadline - now) * 1000 + 0.5);
+        if (ms)
+            guest_sleep_ms(ms);
+    }
+    // Carry fractional milliseconds across frames, dropping missed deadlines.
+    deadline += period;
+}
+
 int main(int argc, char **argv) {
 #ifdef __EMSCRIPTEN__
     return web_main(argc, argv);
@@ -2138,6 +2161,7 @@ int main(int argc, char **argv) {
         return 3;
     }
     host_present_start(g_surface, dw, dh);
+    d3d9_set_gpu_pacer(pace_d3d9);
     // Said out loud, because "the keyboard does nothing" and "the window
     // never gained focus" look identical from the outside.
     printf(RECOMP_APP_NAME ": window %dx%d points, %dx%d pixels, focus %s\n", bw, bh, dw, dh,

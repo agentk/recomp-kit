@@ -150,6 +150,8 @@ void qmixer_gate_reset_for_test();
 // Test only: XInputEnable's stored state and the keystroke replay position.
 void xinput_reset_for_test();
 
+void d3d9_set_gpu_pacer(void (*pace)());
+
 // A frame presented by a device that renders a whole CPU image itself: begin
 // before host_present, end right after it, which seals the frame.
 void ddraw_external_present_begin(void);

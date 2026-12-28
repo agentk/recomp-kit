@@ -1382,7 +1382,10 @@ class Renderer final : public D9Backend {
         set_render_scale_base(t.desc.height, base_rows_);
         w = (uint32_t)t.texture.width;
         h = (uint32_t)t.texture.height;
-        keep_presented(t, w, h);
+        // Only headless captures read the previous frame. Window dumps
+        // below read the current texture directly.
+        if (!host_present_windowed())
+            keep_presented(t, w, h);
         flush();
         if (probing())
             probe_dump();

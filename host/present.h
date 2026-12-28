@@ -95,8 +95,8 @@ void host_present_point_to_game(struct HostGameRect rect, int32_t x, int32_t y, 
 // shows, after everything has been composited into the surface - and the
 // Direct3D render target as it stood at EndScene, to
 // build/recomp/live/frames/. RECOMP_HOST_DUMP_DIR moves that directory.
-// RECOMP_HOST_MAX_FPS=N paces the guest to N presents a second; unset or 0
-// leaves pacing to the swapchain and the game.
+// RECOMP_HOST_MAX_FPS=N requests N presents a second. Native SDL GPU D3D9
+// defaults to 60 after seal. Other paths default to uncapped. Zero disables the cap.
 // ---------------------------------------------------------------------------
 // 0 when dumping is off.
 uint32_t host_dump_every(void);
@@ -309,6 +309,8 @@ controls::ControlsView host_present_controls(void);
 #include "gpu/gpu.h"
 #include <functional>
 #include <memory>
+bool host_present_windowed();
+
 // The drawable the presenter composes into, in pixels; false before one exists.
 bool host_present_drawable(int *w, int *h);
 #include <vector>

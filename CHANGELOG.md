@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Native SDL GPU D3D9 now defaults to 60 FPS and gives other guest threads
+  time to run after each sealed frame. Set `RECOMP_HOST_MAX_FPS` to another
+  rate or 0 for unlimited rendering. Windowed Metal skips the full-frame
+  copy used for headless screenshots.
+
 - Smoke screenshots wait for deferred draws before reading a Direct3D 9
   frame. This prevents a crash when a capture interrupts batch recording.
 

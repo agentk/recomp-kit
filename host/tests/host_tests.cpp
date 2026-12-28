@@ -5131,6 +5131,7 @@ extern "C" void ddraw_window_presented() {
 // ignored seal notifications. Drive the real window wake predicate instead.
 static void test_windowed_first_blit_presents_without_prior_completion() {
     host_present_test_begin(false, false);
+    CHECK(host_present_windowed());
     CHECK(!host_present_test_window_wake(0));
     test_frame_builder frame;
     frame.screen_class = HOST_SCREEN_MENU;
@@ -5533,6 +5534,7 @@ static void test_continuous_metric_needs_40s_and_reports_min_bucket() {
     CHECK_EQ(minimum, 120);
     host_present_stop();
     host_present_test_begin(true, true);
+    CHECK(!host_present_windowed());
     feed_presenter_seconds(45);
     CHECK_EQ(host_metric_continuous(&minimum, &elapsed), 0);
     CHECK_EQ(host_metric_throughput(&minimum, &elapsed), 1);

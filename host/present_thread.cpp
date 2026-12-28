@@ -1529,6 +1529,11 @@ bool host_present_stage_into(void *handle, gpu::Texture src, int w, int h, int g
     return ok;
 }
 // The drawable the presenter composes into, in pixels. False before one exists.
+bool host_present_windowed() {
+    auto s = active.load();
+    return s && !s->offscreen;
+}
+
 bool host_present_drawable(int *w, int *h) {
     auto s = active.load();
     if (!s)

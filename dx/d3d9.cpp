@@ -1085,6 +1085,11 @@ void Dev_Clear(X86 *c) {
                    : D3DERR_INVALIDCALL);
 }
 
+static void (*gpu_pacer)() = nullptr;
+void d3d9_set_gpu_pacer(void (*pace)()) {
+    gpu_pacer = pace;
+}
+
 // (this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion). The back
 // buffer goes to the host as a 32-bit frame: the first thing this module puts
 // on screen.
@@ -1097,6 +1102,9 @@ void Dev_Present(X86 *c) {
         host_present(nullptr, (int)bb->width, (int)bb->height, 32, nullptr, (int)bb->pitch);
         host_d9_present(bb->id, bb->width, bb->height);
         ddraw_external_present_end();
+        // Yield only after publishing the immutable frame and releasing the writer.
+        if (gpu_pacer)
+            gpu_pacer();
         com_ret(c, D3D_OK9);
         return;
     }

@@ -466,6 +466,8 @@ bool host_messages_pending();
 // Blocks the calling guest thread for `ms` and lets the other guest threads
 // run. GetMessageA uses it so waiting for a message is a real wait.
 void guest_sleep_ms(uint32_t ms);
+// Optional pacing must never hand off an atomic stretch or block a free-running thread.
+bool sched_can_sleep();
 // Runtime-owned cooperative workers bypass CreateThread's diagnostic sync/skip
 // modes. Creation/inspection/close require the guest baton; event signalling
 // from a host thread uses guest_event_signal_from_host below.

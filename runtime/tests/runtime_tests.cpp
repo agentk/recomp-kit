@@ -4919,11 +4919,17 @@ static void test_mod_seams(X86 *c) {
     // scheduler, so it must say it is not a guest thread - which is the whole
     // point, because t_self would have called it thread 0.
     check(!sched_is_guest_thread(), "a plain host thread is not a guest thread");
-    static bool inside = false, baton_inside = false;
+    check(!sched_can_sleep(), "pacing skips a host thread");
+    static bool inside = false, baton_inside = false, can_sleep = false, atomic_sleep = true;
     run_on_guest_thread(c, [] {
         inside = sched_is_guest_thread();
         baton_inside = sched_holds_baton();
+        can_sleep = sched_can_sleep();
+        sched_atomic_enter(0);
+        atomic_sleep = sched_can_sleep();
+        sched_atomic_leave();
     });
+    check(can_sleep && !atomic_sleep, "pacing hands off only outside an atomic stretch");
     check(inside, "a registered guest thread says so");
     check(baton_inside, "and it holds the baton while it runs");
     check(sched_guest_threads_stopped(), "and it has finished by the time we look");
