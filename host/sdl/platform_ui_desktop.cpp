@@ -117,6 +117,9 @@ void redirect_stdio_to_logcat() {
 void platform_ui_init_hints() {
 #ifdef __ANDROID__
     redirect_stdio_to_logcat();
+    // Record new and repeated frames independently of the on-screen overlay.
+    if (!getenv("RECOMP_PACING_LOG"))
+        os_setenv("RECOMP_PACING_LOG", "1");
     // SDL_HINT_ORIENTATIONS is set per device class in platform_ui_create_window
     // instead of here: reading the display needs SDL_Init, which has not run
     // yet at this point, and SDLActivity only reads the hint once, from

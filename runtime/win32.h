@@ -473,6 +473,11 @@ bool sched_can_sleep();
 // from a host thread uses guest_event_signal_from_host below.
 uint32_t guest_runtime_thread_create(uint32_t start, uint32_t param);
 bool guest_runtime_thread_alive(uint32_t handle);
+// Guest-baton hooks can try a guest critical section without yielding.
+// Pair every successful acquisition with guest_leave_critical_section.
+bool guest_try_critical_section(uint32_t cs);
+void guest_leave_critical_section(uint32_t cs);
+
 bool win32_close_handle(uint32_t handle);
 // WaitForMultipleObjects for the calling guest thread: WAIT_OBJECT_0 + i,
 // WAIT_ABANDONED_0 + i, WAIT_TIMEOUT (0x102) or WAIT_FAILED. A zero timeout

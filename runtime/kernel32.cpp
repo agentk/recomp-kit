@@ -4571,6 +4571,14 @@ void k_UnhandledExceptionFilter(X86 *c) {
 // reaches on Windows, so both abort with the state that caused them.
 } // namespace
 
+bool guest_try_critical_section(uint32_t cs) {
+    return cs && critsec::atomic_ok(cs) && sched_try_critsec(cs);
+}
+
+void guest_leave_critical_section(uint32_t cs) {
+    sched_leave_critsec(cs);
+}
+
 bool win32_close_handle(uint32_t handle) {
     HObj *o = handle_any(handle);
     if (!o)
