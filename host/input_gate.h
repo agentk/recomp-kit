@@ -131,6 +131,27 @@ inline bool host_skip_shortcut(bool command, bool down, bool held) {
     return command && (down || !held);
 }
 
+// Recover a missing release only for hardware presses. Trust a native
+// keyboard query only after it has confirmed this particular press.
+struct HostHeldKey {
+    bool forwarded = false;
+    bool hardware = false;
+    bool confirmed = false;
+    bool missed = false;
+    uint16_t raw = 0;
+
+    bool needs_release(bool sdl_down, int native) {
+        if (!hardware)
+            return false;
+        if (native == 1)
+            confirmed = true;
+        const bool up = !sdl_down || (confirmed && native == 0);
+        const bool release = missed && up;
+        missed = up;
+        return release;
+    }
+};
+
 // One queued input event, reduced to what the batching rule needs to know.
 struct HostInputStep {
     uint8_t is_button; // a press or a release, rather than motion or a wheel

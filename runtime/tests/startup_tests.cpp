@@ -1,5 +1,6 @@
 // Startup APIs and 32-bit ABI edge cases checked without a game image.
 #include "../imports.h"
+#include "../imports_cs.h"
 #include "../loader.h"
 #include "../memory.h"
 #include "../win32.h"
@@ -51,6 +52,31 @@ static std::set<std::string> find(X86 *c, const std::string &pattern) {
 }
 static void value(X86 *c) {
     set_eax(c, 0x12345678);
+}
+// The 64-bit stream has 72-byte headers. Fill its 8 MiB ring up to
+// the last eight bytes, then force the next command across the boundary.
+static uint32_t received;
+static void count_command(X86 *c) {
+    if (rd32(arg(c, 0)) == received)
+        ++received;
+}
+static void test_short_wrap(X86 *c) {
+    if (sizeof(void *) != 8)
+        return;
+    const ImportDeferSpec spec{"short-wrap", 0, 1, 1};
+    imports_cs_register(&spec, 1);
+    const int id = imports_cs_spec_of(spec.name);
+    const uint32_t data = heap_alloc(65536, true);
+    X86 frame = *c;
+    frame.r[R_ESP] = scratch;
+    wr32(scratch + 4, data);
+    for (unsigned i = 0; i < 129; ++i) {
+        wr32(data, i);
+        wr32(scratch + 8, 65536 - 72 - (i == 127 ? 8 : 0));
+        CHECK(imports_cs_defer(&frame, id, count_command, 2));
+    }
+    imports_cs_drain();
+    CHECK(received == 129);
 }
 int main() {
     mem_init();
@@ -135,6 +161,7 @@ int main() {
         CHECK(call(c, "user32.dll", "GetAsyncKeyState", {key}) == 1);
         CHECK(call(c, "user32.dll", "GetAsyncKeyState", {key}) == 0);
     }
+    test_short_wrap(c);
     // Fill the entire shim region last: later API resolutions cannot allocate.
     uint32_t last = 0;
     const uint32_t start = imports_count();

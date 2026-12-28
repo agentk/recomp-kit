@@ -23,6 +23,10 @@
 #define RRF_SUBKEY_WOW6432KEY 0x00020000
 #endif
 
+int os_key_state(uint16_t) {
+    return -1;
+}
+
 namespace {
 
 std::wstring widen(const char *utf8) {

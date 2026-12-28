@@ -1083,12 +1083,36 @@ void update_editor_text_input() {
         SDL_StopTextInput(g_window);
 }
 
+// The SDL thread owns this state, including presses still waiting for the
+// guest baton. Never infer a press or poll keys that belong to other apps.
+HostHeldKey held_keys[SDL_SCANCODE_COUNT];
+
+// A missing key-up can leave both DirectInput and the message consumer
+// walking forever. After draining events, check held hardware keys twice
+// across pumps before routing a release through the normal ordered path.
+void reconcile_keys() {
+    static uint64_t last = 0;
+    const uint64_t now = SDL_GetTicksNS();
+    if (now - last < 16000000 || SDL_GetKeyboardFocus() != g_window)
+        return;
+    last = now;
+    int count = 0;
+    const bool *keys = SDL_GetKeyboardState(&count);
+    for (int i = 0; i < count && i < SDL_SCANCODE_COUNT; ++i) {
+        HostHeldKey &held = held_keys[i];
+        if (!held.hardware || !held.needs_release(keys[i], os_key_state(held.raw)))
+            continue;
+        held = {};
+        SDL_KeyboardEvent up{};
+        up.scancode = SDL_Scancode(i);
+        up.mod = SDL_GetModState();
+        handle_key(up, false);
+    }
+}
+
 // One SDL event, translated into both of the input paths the game reads: the
 // DirectInput device state, and the Win32 message queue.
 void handle_event(const SDL_Event &event) {
-    // Track forwarded presses on the SDL thread, including queued presses
-    // that have not reached the guest yet.
-    static bool forwarded[SDL_SCANCODE_COUNT] = {};
     if (platform_ui_handle_lifecycle(event))
         return;
     if (handle_editor_event(event))
@@ -1158,19 +1182,28 @@ void handle_event(const SDL_Event &event) {
         }
         break;
     case SDL_EVENT_KEY_DOWN:
-    case SDL_EVENT_KEY_UP:
+    case SDL_EVENT_KEY_UP: {
         // Command combinations belong to the application, not the game:
         // Command-Q quits through SDL_EVENT_QUIT and Command-H hides.
         if (unsigned(event.key.scancode) >= SDL_SCANCODE_COUNT)
             break;
-        if (host_skip_shortcut(event.key.mod & SDL_KMOD_GUI, event.type == SDL_EVENT_KEY_DOWN,
-                               forwarded[event.key.scancode]))
+        HostHeldKey &held = held_keys[event.key.scancode];
+        const bool down = event.type == SDL_EVENT_KEY_DOWN;
+        if (host_skip_shortcut(event.key.mod & SDL_KMOD_GUI, down, held.forwarded))
             break;
-        forwarded[event.key.scancode] = event.type == SDL_EVENT_KEY_DOWN;
-        handle_key(event.key, event.type == SDL_EVENT_KEY_DOWN);
+        // SDL may label a fresh press a repeat after a lost release.
+        if (!down || !event.key.repeat || !held.forwarded) {
+            held = {};
+            held.forwarded = down;
+            held.hardware = down && event.key.which && !is_modifier_scancode(event.key.scancode);
+            held.raw = event.key.raw;
+        }
+        handle_key(event.key, down);
         break;
+    }
     case SDL_EVENT_WINDOW_FOCUS_LOST:
-        memset(forwarded, 0, sizeof forwarded);
+        for (auto &held : held_keys)
+            held = {};
         trace_state("focus LOST");
         g_platform_capture_requested = false;
         update_platform_pointer_capture();
@@ -1363,6 +1396,7 @@ int service(double seconds) {
             break;
         handle_event(event);
     }
+    reconcile_keys();
     // Input that was only QUEUED still counts as input having arrived: the
     // guest should re-check its condition and come back through the tick,
     // which is where the queue is applied.

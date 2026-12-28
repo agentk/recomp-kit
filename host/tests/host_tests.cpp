@@ -7171,6 +7171,31 @@ static void test_input_gate() {
     CHECK(gate_next_message(&ctx, nullptr) == 0x0101); // WM_KEYUP
     CHECK(!host_guest_key_down(m.vk));
 
+    // Simulate a missing W release while D stays held. The OS confirms
+    // both presses, then reports W up twice while SDL still says down.
+    HostHeldKey w{true, true}, d{true, true}, synthetic{true, false};
+    CHECK(!host_key_event(0x0d, true, 0));
+    CHECK(!host_key_event(0x02, true, 0));
+    gate_drain(&ctx);
+    CHECK(!w.needs_release(true, 1));
+    CHECK(!d.needs_release(true, 1));
+    CHECK(!w.needs_release(true, 0));
+    CHECK(!w.needs_release(true, 1)); // transient disagreement
+    CHECK(!w.needs_release(true, 0));
+    if (w.needs_release(true, 0))
+        host_key_event(0x0d, false, 0);
+    CHECK(!d.needs_release(true, 1));
+    CHECK(!host_guest_key_down('W') && host_guest_key_down('D'));
+    CHECK(gate_next_message(&ctx, &wp) == 0x0101 && wp == 'W');
+    host_input_peek(nullptr, nullptr, nullptr, nullptr, nullptr, keys);
+    CHECK(!keys[0x11] && keys[0x20]);
+    CHECK(!synthetic.needs_release(false, 0));
+    CHECK(!synthetic.needs_release(false, 0));
+    CHECK(!d.needs_release(false, -1));
+    CHECK(d.needs_release(false, -1));
+    host_key_event(0x02, false, 0);
+    gate_drain(&ctx);
+
     // Layout punctuation survives translation too. Editing keys without a
     // supplied character still use USER32's normal control-character path.
     for (uint32_t character : {'g', '?'}) {

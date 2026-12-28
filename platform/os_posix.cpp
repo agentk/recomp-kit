@@ -29,10 +29,23 @@
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <CoreGraphics/CGEventSource.h>
+#endif
 #endif
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
+
+int os_key_state(uint16_t native_code) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    return CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, native_code) ? 1 : 0;
+#else
+    (void)native_code;
+    return -1;
+#endif
+}
 
 struct OsThread {
     pthread_t handle;

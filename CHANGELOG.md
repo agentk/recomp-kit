@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The import command stream skips short tails that cannot hold a wrap
+  marker. This fixes a startup crash when only eight bytes remain.
+- SDL reconciles held hardware keys after pumping events. On macOS the
+  host can also recover a missing release from the native keyboard state.
+
 - SDL keeps new events behind pending input and forwards releases of held
   keys even when Command is pressed. System-cursor games receive queued mouse
   presses and releases together through window messages. Polling games keep

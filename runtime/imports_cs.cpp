@@ -111,10 +111,18 @@ void worker_main() {
             }
         }
         while (head != tail) {
-            const Header *h = (const Header *)(g_ring + (head % RING_BYTES));
-            if (h->fn)
-                run_entry(*h, (const uint8_t *)(h + 1));
-            head += h->size;
+            const size_t at = head % RING_BYTES;
+            const size_t remaining = RING_BYTES - at;
+            // A short tail cannot hold a header. The producer counts the
+            // padding in tail but leaves it untouched, so skip it implicitly.
+            if (remaining < sizeof(Header)) {
+                head += remaining;
+            } else {
+                const Header *h = (const Header *)(g_ring + at);
+                if (h->fn)
+                    run_entry(*h, (const uint8_t *)(h + 1));
+                head += h->size;
+            }
             g_head.store(head, std::memory_order_seq_cst);
         }
     }
@@ -200,9 +208,12 @@ bool imports_cs_defer(X86 *c, int spec, void (*fn)(X86 *), uint8_t argc) {
     while (tail + wrap + size - g_head.load(std::memory_order_acquire) > RING_BYTES)
         std::this_thread::yield();
     if (wrap) {
-        Header *m = (Header *)(g_ring + at);
-        m->fn = nullptr;
-        m->size = (uint32_t)wrap;
+        // As few as eight bytes can remain, too little even for fn + size.
+        if (wrap >= sizeof(Header)) {
+            Header *m = (Header *)(g_ring + at);
+            m->fn = nullptr;
+            m->size = (uint32_t)wrap;
+        }
         tail += wrap;
         at = 0;
     }

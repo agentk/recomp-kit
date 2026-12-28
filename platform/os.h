@@ -35,6 +35,10 @@ OsThreadId os_thread_self(void);
 OsThreadId os_thread_id_of(const OsThread *t);
 
 // ---------------------------------------------------------------------------
+// Physical state for a native key previously pressed in the window.
+// Returns 1 for down, 0 for up and -1 when unavailable.
+int os_key_state(uint16_t native_code);
+
 // Virtual memory: a zero-filled, readable, writable, page-aligned region.
 // ---------------------------------------------------------------------------
 void *os_vm_reserve(size_t bytes); // NULL on failure
