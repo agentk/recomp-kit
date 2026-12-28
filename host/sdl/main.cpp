@@ -730,6 +730,17 @@ bool is_modifier_scancode(SDL_Scancode sc) {
            sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI || sc == SDL_SCANCODE_CAPSLOCK;
 }
 
+// Trace movement keys only. Compare SDL edges with the messages posted
+// under the guest baton and the game's own key callback.
+void trace_movement(SDL_Scancode sc, bool down, const char *source) {
+    static const bool enabled = recomp_env("TRACE_MOVEMENT") != nullptr;
+    if (!enabled || (sc != SDL_SCANCODE_A && sc != SDL_SCANCODE_S && sc != SDL_SCANCODE_W &&
+                     sc != SDL_SCANCODE_D))
+        return;
+    fprintf(stderr, "[movement] %llu %s %c %s\n", (unsigned long long)SDL_GetTicks(), source,
+            host_vk_from_mac(host_keycode_from_scancode(sc)), down ? "down" : "up");
+}
+
 void handle_key(const SDL_KeyboardEvent &event, bool down) {
     if (is_modifier_scancode(event.scancode)) {
         PendingInput e;
@@ -839,15 +850,6 @@ void apply_input(const PendingInput &e) {
 void apply_focus(bool focused, uint32_t modifier_flags) {
     if (!host_main_window())
         return; // the guest has no window yet
-    post(WM_ACTIVATEAPP_, focused ? 1 : 0, 0);
-    post(WM_ACTIVATE_, focused ? 1 : 0, 0);
-    post(focused ? WM_SETFOCUS_ : WM_KILLFOCUS_, 0, 0);
-    if (focused)
-        post(WM_PAINT_, 0, 0);
-    // Whatever is held right now became held while another application had
-    // the focus, so no event announced it and the gate's state says it is up.
-    if (focused)
-        host_gate_sync_modifiers(modifier_flags);
     if (!focused) {
         // The pointer goes back to the user BEFORE the state is cleared:
         // host_gate_release_all drops the capture flag, and the platform
@@ -859,6 +861,15 @@ void apply_focus(bool focused, uint32_t modifier_flags) {
         host_gate_release_all();
         g_buttons = 0;
     }
+    post(WM_ACTIVATEAPP_, focused ? 1 : 0, 0);
+    post(WM_ACTIVATE_, focused ? 1 : 0, 0);
+    post(focused ? WM_SETFOCUS_ : WM_KILLFOCUS_, 0, 0);
+    if (focused)
+        post(WM_PAINT_, 0, 0);
+    // Whatever is held right now became held while another application had
+    // the focus, so no event announced it and the gate's state says it is up.
+    if (focused)
+        host_gate_sync_modifiers(modifier_flags);
 }
 
 void post_drawable_size();
@@ -1106,6 +1117,7 @@ void reconcile_keys() {
         SDL_KeyboardEvent up{};
         up.scancode = SDL_Scancode(i);
         up.mod = SDL_GetModState();
+        trace_movement(up.scancode, false, "recovered");
         handle_key(up, false);
     }
 }
@@ -1191,13 +1203,27 @@ void handle_event(const SDL_Event &event) {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
         if (host_skip_shortcut(event.key.mod & SDL_KMOD_GUI, down, held.forwarded))
             break;
+#if RECOMP_HOOK_NO_REPEAT_VKS_COUNT > 0
+        static constexpr uint32_t no_repeat[] = RECOMP_HOOK_NO_REPEAT_VKS;
+        if (down && event.key.repeat) {
+            const auto key = host_keycode_from_scancode(event.key.scancode);
+            if (key != 0xffff &&
+                host_skip_repeat(down, event.key.repeat, host_vk_from_mac(key), no_repeat)) {
+                trace_movement(event.key.scancode, true, "ignored-repeat");
+                break;
+            }
+        }
+#endif
         // SDL may label a fresh press a repeat after a lost release.
         if (!down || !event.key.repeat || !held.forwarded) {
             held = {};
             held.forwarded = down;
             held.hardware = down && event.key.which && !is_modifier_scancode(event.key.scancode);
             held.raw = event.key.raw;
+            // A brief tap can finish before the next periodic sample.
+            held.confirmed = held.hardware && os_key_state(held.raw) == 1;
         }
+        trace_movement(event.key.scancode, down, event.key.repeat ? "repeat" : "SDL");
         handle_key(event.key, down);
         break;
     }

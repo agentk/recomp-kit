@@ -69,6 +69,9 @@ void post(uint32_t msg, uint32_t wparam, uint32_t lparam) {
 void post_key(HostKeyMapping m, bool down, bool sys, bool context, uint32_t character) {
     if (!m.vk)
         return;
+    static const bool trace = recomp_env("TRACE_MOVEMENT") != nullptr;
+    if (trace && (m.vk == 'A' || m.vk == 'S' || m.vk == 'W' || m.vk == 'D'))
+        fprintf(stderr, "[movement] posting %c %s\n", m.vk, down ? "down" : "up");
     bool was_down = g_guest_key[m.vk];
     g_guest_key[m.vk] = down;
     uint32_t lparam = host_key_lparam(m, down, context, down ? was_down : true);
@@ -709,6 +712,14 @@ void host_gate_release_all() {
     // has the focus, so it all comes up now - on BOTH sides. A filter left
     // holding a consumed key would answer the next press as a repeat and
     // never ask its callbacks again.
+    // A window that tracks movement from messages cannot see a cleared
+    // DirectInput array. Close only presses that reached the guest.
+    const bool alt = (g_guest_modifiers & 4) != 0;
+    for (int i = 0; i < host_key_mapping_count(); ++i) {
+        const HostKeyMapping m = host_key_mapping_table()[i];
+        if (m.vk && g_guest_key[m.vk] && !bit_for_dik(m.dik))
+            post_key(m, false, alt, alt, 0);
+    }
     host_input_release_all();
     mods_input_release_all();
     memset(g_guest_key, 0, sizeof g_guest_key);

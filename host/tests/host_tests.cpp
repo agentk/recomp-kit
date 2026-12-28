@@ -6801,6 +6801,14 @@ static void test_input_batch_limit() {
     CHECK(!host_skip_shortcut(true, false, true));
     CHECK(host_skip_shortcut(true, false, false));
     CHECK(host_skip_shortcut(true, true, false));
+    constexpr uint32_t no_repeat[] = {'W', 'A', 'S', 'D'};
+    for (uint32_t vk : no_repeat) {
+        CHECK(!host_skip_repeat(true, false, vk, no_repeat));
+        CHECK(host_skip_repeat(true, true, vk, no_repeat));
+        CHECK(!host_skip_repeat(false, false, vk, no_repeat));
+        CHECK(!host_skip_repeat(false, true, vk, no_repeat));
+    }
+    CHECK(!host_skip_repeat(true, true, 'E', no_repeat));
     // The cut is before the release even with events between.
     const HostInputStep held[] = {down, motion, motion, up};
     CHECK_EQ(host_input_batch_limit(held, 4), 3u);
@@ -7195,6 +7203,41 @@ static void test_input_gate() {
     CHECK(d.needs_release(false, -1));
     host_key_event(0x02, false, 0);
     gate_drain(&ctx);
+
+    // A final repeat and release in the same pump must leave only the
+    // release queued, even for a guest that dispatches the batch backwards.
+    constexpr uint32_t held_keys[] = {'A', 'S'};
+    auto send_a = [](bool down, bool repeat, const auto &keys) {
+        if (!host_skip_repeat(down, repeat, 'A', keys))
+            host_key_event(0x00, down, 0);
+    };
+    send_a(true, false, held_keys);
+    CHECK(gate_next_message(&ctx, &wp) == 0x0100 && wp == 'A');
+    send_a(true, true, held_keys);
+    send_a(false, false, held_keys);
+    CHECK(gate_next_message(&ctx, &wp) == 0x0101 && wp == 'A');
+    CHECK(gate_next_message(&ctx, nullptr) == 0);
+    CHECK(!host_guest_key_down('A'));
+
+    // Overlapping A/S presses. A message-driven guest must see each
+    // release even if focus is lost between them.
+    for (bool release_s_first : {true, false}) {
+        for (bool lost_focus : {false, true}) {
+            CHECK(!host_key_event(0x00, true, 0));
+            CHECK(!host_key_event(0x01, true, 0));
+            CHECK(gate_next_message(&ctx, &wp) == 0x0100 && wp == 'A');
+            CHECK(gate_next_message(&ctx, &wp) == 0x0100 && wp == 'S');
+            CHECK(!host_key_event(release_s_first ? 0x01 : 0x00, false, 0));
+            CHECK(gate_next_message(&ctx, &wp) == 0x0101 && wp == (release_s_first ? 'S' : 'A'));
+            if (lost_focus)
+                host_gate_release_all();
+            else
+                CHECK(!host_key_event(release_s_first ? 0x00 : 0x01, false, 0));
+            CHECK(gate_next_message(&ctx, &wp) == 0x0101 && wp == (release_s_first ? 'A' : 'S'));
+            CHECK(!host_guest_key_down('A') && !host_guest_key_down('S'));
+            CHECK(gate_next_message(&ctx, nullptr) == 0);
+        }
+    }
 
     // Layout punctuation survives translation too. Editing keys without a
     // supplied character still use USER32's normal control-character path.

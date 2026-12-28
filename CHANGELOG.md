@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Games can list Windows virtual keys in `[hooks] no_repeat_vks` to
+  suppress SDL auto-repeat for held controls. Other keys keep repeating.
+
+- SDL sends outstanding non-modifier key releases before focus loss and
+  checks native key state at press time for short taps. Set
+  `RECOMP_TRACE_MOVEMENT=1` to trace WASD events and posted messages.
+
 - The import command stream skips short tails that cannot hold a wrap
   marker. This fixes a startup crash when only eight bytes remain.
 - SDL reconciles held hardware keys after pumping events. On macOS the

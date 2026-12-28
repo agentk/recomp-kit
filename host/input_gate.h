@@ -131,6 +131,17 @@ inline bool host_skip_shortcut(bool command, bool down, bool held) {
     return command && (down || !held);
 }
 
+// Some guests track held actions from key messages and can process a
+// trailing auto-repeat after the release. Keep the first press and every up.
+template <unsigned N>
+inline bool host_skip_repeat(bool down, bool repeat, uint32_t vk, const uint32_t (&keys)[N]) {
+    if (down && repeat)
+        for (uint32_t key : keys)
+            if (vk == key)
+                return true;
+    return false;
+}
+
 // Recover a missing release only for hardware presses. Trust a native
 // keyboard query only after it has confirmed this particular press.
 struct HostHeldKey {
