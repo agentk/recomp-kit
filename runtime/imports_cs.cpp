@@ -50,8 +50,9 @@ std::unordered_map<std::string, int> &spec_index() {
 }
 
 uint8_t *g_ring = nullptr;
-std::atomic<uint64_t> g_head{0}; // consumed (run) bytes
-std::atomic<uint64_t> g_tail{0}; // produced bytes
+// Keep the worker cursor off the producer cache line.
+alignas(64) std::atomic<uint64_t> g_head{0}; // consumed (run) bytes
+alignas(64) std::atomic<uint64_t> g_tail{0}; // produced bytes
 uint32_t g_scratch = 0;          // guest block the worker builds frames in
 std::thread *g_worker = nullptr;
 std::mutex g_m;
@@ -205,8 +206,14 @@ bool imports_cs_defer(X86 *c, int spec, void (*fn)(X86 *), uint8_t argc) {
     size_t at = tail % RING_BYTES;
     const size_t wrap = RING_BYTES - at < size ? RING_BYTES - at : 0;
     // Room for the entry (and a wrap marker before it).
-    while (tail + wrap + size - g_head.load(std::memory_order_acquire) > RING_BYTES)
-        std::this_thread::yield();
+    // The baton serializes producers. An older head only underestimates
+    // free space, so refresh it only when the next entry might not fit.
+    static uint64_t known_head = 0;
+    const uint64_t end = tail + wrap + size;
+    if (end - known_head > RING_BYTES) {
+        while (end - (known_head = g_head.load(std::memory_order_acquire)) > RING_BYTES)
+            std::this_thread::yield();
+    }
     if (wrap) {
         // As few as eight bytes can remain, too little even for fn + size.
         if (wrap >= sizeof(Header)) {

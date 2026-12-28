@@ -17,7 +17,8 @@ class PerformanceOverlay {
               const FramePacingSnapshot &s, double now, int mode, int limit);
 
   private:
-    static constexpr int width = 330, height = 136;
+    static constexpr int panel_width = 330, height = 136;
+    int texture_w_ = 0;
     void update(gpu::Device *device, const FramePacingSnapshot &s, int mode, int limit);
     gpu::Device *device_ = nullptr;
     gpu::Texture texture_;

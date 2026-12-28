@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 namespace {
 struct Canvas {
@@ -46,26 +47,32 @@ PerformanceOverlay::~PerformanceOverlay() {
 // 50 ms scale and marks samples exceeding the selected frame budget.
 void PerformanceOverlay::update(gpu::Device *device, const FramePacingSnapshot &s, int mode,
                                 int limit) {
-    const int used = mode == 2 ? height : 88;
+    const int width = mode == 3 ? 128 : panel_width;
+    const int used = mode == 3 ? 28 : (mode == 2 ? height : 88);
     pixels_.assign(size_t(width) * used * 4, 0);
     Canvas c{pixels_, width, used};
     c.fill(0, 0, width, used, 6, 9, 15, 224);
     char line[64];
-    snprintf(line, sizeof line, "NEW %5.1f FPS  DSP %5.1f", s.new_fps, s.display_fps);
-    c.text(10, 6, line, 115, 255, 196);
-    snprintf(line, sizeof line, "FRAME %5.1f ms P95 %5.1f", s.median_ms, s.p95_ms);
-    c.text(10, 24, line, 235, 242, 255);
-    snprintf(line, sizeof line, "GPU %4.1f ms  AGE %4.1f ms", s.gpu_ms, s.age_ms);
-    c.text(10, 42, line, 204, 217, 237);
-    char cap[24];
-    if (limit)
-        snprintf(cap, sizeof cap, "CAP %d", limit);
-    else
-        snprintf(cap, sizeof cap, "ORIGINAL");
-    snprintf(line, sizeof line, "RPT %3.0f%% DROP %llu %s", s.repeat_percent,
-             (unsigned long long)s.drops, cap);
-    line[26] = 0;
-    c.text(10, 60, line, 204, 217, 237);
+    if (mode == 3) {
+        snprintf(line, sizeof line, "%5.1f FPS", s.new_fps);
+        c.text(10, 6, line, 115, 255, 196);
+    } else {
+        snprintf(line, sizeof line, "NEW %5.1f FPS  DSP %5.1f", s.new_fps, s.display_fps);
+        c.text(10, 6, line, 115, 255, 196);
+        snprintf(line, sizeof line, "FRAME %5.1f ms P95 %5.1f", s.median_ms, s.p95_ms);
+        c.text(10, 24, line, 235, 242, 255);
+        snprintf(line, sizeof line, "GPU %4.1f ms  AGE %4.1f ms", s.gpu_ms, s.age_ms);
+        c.text(10, 42, line, 204, 217, 237);
+        char cap[24];
+        if (limit)
+            snprintf(cap, sizeof cap, "CAP %d", limit);
+        else
+            snprintf(cap, sizeof cap, "ORIGINAL");
+        snprintf(line, sizeof line, "RPT %3.0f%% DROP %llu %s", s.repeat_percent,
+                 (unsigned long long)s.drops, cap);
+        line[26] = 0;
+        c.text(10, 60, line, 204, 217, 237);
+    }
     if (mode == 2) {
         // Fixed 0..50ms axis from the bottom edge. A red bar means a missed budget.
         const double budget = 1000.0 / (limit ? limit : 60);
@@ -86,6 +93,7 @@ void PerformanceOverlay::update(gpu::Device *device, const FramePacingSnapshot &
         device_ = device;
         texture_ = device->create_texture(
             {width, used, gpu::Format::RGBA8, gpu::UsageSampled | gpu::UsageCpu, 1});
+        texture_w_ = width;
         texture_h_ = used;
     }
     if (texture_)
@@ -95,6 +103,13 @@ void PerformanceOverlay::update(gpu::Device *device, const FramePacingSnapshot &
 void PerformanceOverlay::draw(gpu::Device *device, gpu::CommandBuffer cb, gpu::Texture target,
                               int w, int h, const FramePacingSnapshot &s, double now, int mode,
                               int limit) {
+    // The optional compact counter yields to the full diagnostics panel.
+    static const bool compact = [] {
+        const char *v = std::getenv("RECOMP_FPS_COUNTER");
+        return v && *v && *v != '0';
+    }();
+    if (!mode && compact)
+        mode = 3;
     if (!mode || !device || !target || !cb || w <= 0 || h <= 0)
         return;
     if (!texture_ || mode != last_mode_ || now - refreshed_ >= .25 || device_ != device) {
@@ -114,6 +129,7 @@ void PerformanceOverlay::draw(gpu::Device *device, gpu::CommandBuffer cb, gpu::T
     if (!pipeline)
         return;
     const double scale = std::clamp(double(h) / 900.0, 1.0, 3.0);
+    const int width = texture_w_;
     const double ow = std::min(double(w) - 20, width * scale), oh = texture_h_ * (ow / width);
     float rect[] = {float(1 - 2 * (ow + 10) / w), float(1 - 20.0 / h), float(2 * ow / w),
                     float(-2 * oh / h)};

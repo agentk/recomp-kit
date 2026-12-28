@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Android shows new frames per second in the upper right when the detailed
+  overlay is off. Set `RECOMP_FPS_COUNTER=0` in the process environment to
+  hide it. The render command queue now checks the worker's read position
+  only when the producer might run out of space.
+
 - Cache auxiliary DLL entry indices across repeated calls. Dispatch still
   checks the target address and the current hook on every hit.
 

@@ -9705,6 +9705,19 @@ static void test_native_overlay_pixels() {
             fwrite(&pixels[i], 1, 3, f);
         fclose(f);
     }
+
+    // The compact counter leaves the rest of the old panel area untouched.
+    std::fill(pixels.begin(), pixels.end(), 40);
+    device->upload(target, {0, 0, 640, 480}, pixels.data(), 640 * 4);
+    cb = device->begin();
+    overlay.draw(device.get(), cb, target, 640, 480, snapshot, 2, 3, 60);
+    device->commit(cb);
+    device->wait(cb);
+    device->readback(target, {0, 0, 640, 480}, pixels.data(), 640 * 4);
+    CHECK_EQ(pixels[(20 * 640 + 400) * 4], 40);
+    CHECK_EQ(pixels[(60 * 640 + 550) * 4], 40);
+    CHECK(pixels[(12 * 640 + 510) * 4] != 40);
+    device->destroy(target);
 }
 
 // ---- The Direct3D 9 GPU renderer --------------------------------------------
@@ -10412,6 +10425,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--landmark-only")) {
         test_landmark_hidden_evidence();
         printf("landmark: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--overlay-only")) {
+        test_native_overlay_pixels();
+        printf("overlay: %d checks, %d failures\n", g_checks, g_failures);
         return g_failures ? 1 : 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--display-only")) {

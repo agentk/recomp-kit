@@ -118,6 +118,8 @@ void platform_ui_init_hints() {
 #ifdef __ANDROID__
     redirect_stdio_to_logcat();
     // Record new and repeated frames independently of the on-screen overlay.
+    if (!getenv("RECOMP_FPS_COUNTER"))
+        os_setenv("RECOMP_FPS_COUNTER", "1");
     if (!getenv("RECOMP_PACING_LOG"))
         os_setenv("RECOMP_PACING_LOG", "1");
     // SDL_HINT_ORIENTATIONS is set per device class in platform_ui_create_window
