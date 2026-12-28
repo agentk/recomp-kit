@@ -6781,6 +6781,26 @@ static void test_input_batch_limit() {
     // that preceded the press still goes with it.
     const HostInputStep click[] = {motion, down, up};
     CHECK_EQ(host_input_batch_limit(click, 3), 2u);
+    // A message-driven window receives both edges in order. Deferring UP
+    // leaves the button pressed after the click has dismissed a dialog.
+    CHECK_EQ(host_input_batch_limit(click, 3, true), 3u);
+    // An idle slice queued W down. A live W up must follow it.
+    host_input_reset();
+    const bool defer_up = host_queue_input(false, true);
+    if (!defer_up)
+        host_input_key(0x0d, false);
+    host_input_key(0x0d, true);
+    if (defer_up)
+        host_input_key(0x0d, false);
+    HostInputState state{};
+    host_input_state(&state);
+    CHECK_EQ(state.keys[0x11], 0u);
+    host_input_reset();
+    CHECK(host_queue_input(true, false));
+    CHECK(!host_queue_input(false, false));
+    CHECK(!host_skip_shortcut(true, false, true));
+    CHECK(host_skip_shortcut(true, false, false));
+    CHECK(host_skip_shortcut(true, true, false));
     // The cut is before the release even with events between.
     const HostInputStep held[] = {down, motion, motion, up};
     CHECK_EQ(host_input_batch_limit(held, 4), 3u);
@@ -10307,6 +10327,7 @@ static void test_d3d9_constant_bank() {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--keyboard-only")) {
         mem_init();
+        test_input_batch_limit();
         test_input_gate();
         test_input_gate_modifiers();
         printf("keyboard: %d checks, %d failures\n", g_checks, g_failures);

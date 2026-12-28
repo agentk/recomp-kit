@@ -328,15 +328,18 @@ void apply_focus(bool focused, uint32_t modifier_flags);
 bool queue_or_apply(const PendingInput &e) {
 #ifdef __EMSCRIPTEN__
     // The browser's main thread handles events; the game applies them.
-    const bool queue = true;
+    const bool idle = true;
 #else
-    const bool queue = sched_in_idle_slice();
+    const bool idle = sched_in_idle_slice();
 #endif
-    if (queue) {
-        {
-            std::lock_guard<std::mutex> held(g_pending_input_m);
+    bool queue;
+    {
+        std::lock_guard<std::mutex> held(g_pending_input_m);
+        queue = host_queue_input(idle, !g_pending_input.empty());
+        if (queue)
             g_pending_input.push_back(e);
-        }
+    }
+    if (queue) {
         // Announced AFTER the input is in the queue, because a thread woken by
         // this goes straight to the emptiness check - and OUTSIDE the queue
         // lock, because the scheduler asks input_pending() while holding its
@@ -367,7 +370,8 @@ void deliver_pending_input() {
     for (const PendingInput &e : batch)
         steps.push_back(
             {uint8_t(e.kind == PendingInput::BUTTON), uint8_t(e.button), uint8_t(e.down ? 1 : 0)});
-    const uint32_t limit = host_input_batch_limit(steps.data(), uint32_t(steps.size()));
+    const uint32_t limit = host_input_batch_limit(steps.data(), uint32_t(steps.size()),
+                                                  RECOMP_HOOK_SYSTEM_CURSOR != 0);
     // Applied outside the lock, in arrival order. Order is the whole point: a
     // focus loss sits in this queue among the presses it must follow, so
     // replaying a press after it cannot leave a key stuck down.
@@ -1082,6 +1086,9 @@ void update_editor_text_input() {
 // One SDL event, translated into both of the input paths the game reads: the
 // DirectInput device state, and the Win32 message queue.
 void handle_event(const SDL_Event &event) {
+    // Track forwarded presses on the SDL thread, including queued presses
+    // that have not reached the guest yet.
+    static bool forwarded[SDL_SCANCODE_COUNT] = {};
     if (platform_ui_handle_lifecycle(event))
         return;
     if (handle_editor_event(event))
@@ -1154,11 +1161,16 @@ void handle_event(const SDL_Event &event) {
     case SDL_EVENT_KEY_UP:
         // Command combinations belong to the application, not the game:
         // Command-Q quits through SDL_EVENT_QUIT and Command-H hides.
-        if (event.key.mod & SDL_KMOD_GUI)
+        if (unsigned(event.key.scancode) >= SDL_SCANCODE_COUNT)
             break;
+        if (host_skip_shortcut(event.key.mod & SDL_KMOD_GUI, event.type == SDL_EVENT_KEY_DOWN,
+                               forwarded[event.key.scancode]))
+            break;
+        forwarded[event.key.scancode] = event.type == SDL_EVENT_KEY_DOWN;
         handle_key(event.key, event.type == SDL_EVENT_KEY_DOWN);
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        memset(forwarded, 0, sizeof forwarded);
         trace_state("focus LOST");
         g_platform_capture_requested = false;
         update_platform_pointer_capture();

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- SDL keeps new events behind pending input and forwards releases of held
+  keys even when Command is pressed. System-cursor games receive queued mouse
+  presses and releases together through window messages. Polling games keep
+  the existing split across turns.
+
 - `user32.dll`: `GetSystemMetrics(SM_SWAPBUTTON)` answers 0. It answered 1,
   so a game that routes the mouse buttons by it believed they were swapped:
   DeathSpank's menus took a click on the right button only, and a left click
