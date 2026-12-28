@@ -65,9 +65,10 @@ public class RecompActivity extends SDLActivity {
         File resources = getExternalFilesDir(null);
         if (resources != null) {
             try {
+                seedDefaults("profile-defaults", new File(resources, "profile"));
                 unpackCoreAssets("mods/core", new File(resources, "mods/core"));
             } catch (Exception e) {
-                android.util.Log.e("recomp", "Cannot unpack core mod resources", e);
+                android.util.Log.e("recomp", "Cannot unpack app resources", e);
             }
         }
         super.onCreate(savedInstanceState);
@@ -133,6 +134,20 @@ public class RecompActivity extends SDLActivity {
         if (copied > 0 || removed > 0)
             android.util.Log.i("recomp", "unpacked " + copied + " and removed " + removed
                     + " control layout(s) in " + dir);
+    }
+
+    /** Install missing defaults only. Never refresh or prune user files. */
+    private void seedDefaults(String asset, File target) throws java.io.IOException {
+        String[] children = getAssets().list(asset);
+        if (children != null && children.length > 0) {
+            java.nio.file.Files.createDirectories(target.toPath());
+            for (String child : children)
+                seedDefaults(asset + "/" + child, new File(target, child));
+        } else if (!asset.equals("profile-defaults") && !target.exists()) {
+            try (InputStream input = getAssets().open(asset)) {
+                java.nio.file.Files.copy(input, target.toPath());
+            }
+        }
     }
 
     /** Refresh only the app-owned core resources before native startup.

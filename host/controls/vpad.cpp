@@ -159,7 +159,12 @@ void Vpad::rumble(uint16_t *low, uint16_t *high) const {
 
 bool Vpad::controller_connected() const {
     std::lock_guard lock(mutex_);
-    return controller_connected_;
+    return controller_connected_ || touch_pad_connected_;
+}
+
+void Vpad::set_touch_pad_connected(bool on) {
+    std::lock_guard lock(mutex_);
+    touch_pad_connected_ = on;
 }
 
 void Vpad::set_controller_connected(bool on) {
@@ -179,6 +184,7 @@ void Vpad::reset() {
     rumble_low_ = rumble_high_ = 0;
     rumble_serial_ = 0;
     controller_connected_ = false;
+    touch_pad_connected_ = false;
 }
 
 Vpad &vpad() {

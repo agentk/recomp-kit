@@ -161,6 +161,7 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
     std::vector<SDL_Gamepad *> pads;
     uint64_t last = SDL_GetTicksNS();
     bool redraw = true;
+    bool background = false;
     auto to_canvas = [&](float x, float y, int *cx, int *cy) {
         *cx = bw > 0 ? int(x * float(dw) / float(bw)) : int(x);
         *cy = bh > 0 ? int(y * float(dh) / float(bh)) : int(y);
@@ -210,6 +211,17 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
                         SDL_CloseGamepad(g);
                     presenter.close();
                     return "";
+                case SDL_EVENT_WINDOW_MINIMIZED:
+                    // Android's document picker can destroy the native window
+                    // even though SDL keeps the same SDL_Window and dimensions.
+                    if (!background && device)
+                        presenter.close();
+                    background = true;
+                    break;
+                case SDL_EVENT_WINDOW_RESTORED:
+                    background = false;
+                    redraw = true;
+                    break;
                 case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 case SDL_EVENT_WINDOW_RESIZED:
                 case SDL_EVENT_WINDOW_EXPOSED:
@@ -303,7 +315,7 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
         // The countdown runs only while it can be seen, in small steps, so a
         // slow first frame (an app still launching) does not eat it.
         const uint64_t now = SDL_GetTicksNS();
-        if (canvas.width() > 0)
+        if (!background && canvas.width() > 0)
             launcher.advance(std::min(0.1, double(now - last) / 1e9));
         last = now;
         launcher.tick();
@@ -323,7 +335,9 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
             break; // the last frame shown stays what the player saw
         SDL_GetWindowSizeInPixels(window, &dw, &dh);
         SDL_GetWindowSize(window, &bw, &bh);
-        if (dw <= 0 || dh <= 0)
+        if (background || dw <= 0 || dh <= 0)
+            continue;
+        if (device && !presenter.chain && !presenter.open(native_surface, dw, dh))
             continue;
         if (redraw || launcher.dirty() || canvas.width() != dw || canvas.height() != dh) {
             redraw = false;

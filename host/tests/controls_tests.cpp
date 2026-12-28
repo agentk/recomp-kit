@@ -1072,6 +1072,13 @@ static void test_pad_state_merge() {
 
 static void test_vpad_edges() {
     Vpad v;
+    CHECK(!v.controller_connected());
+    v.set_touch_pad_connected(true);
+    v.set_controller_connected(true);
+    v.set_controller_connected(false);
+    CHECK(v.controller_connected());
+    v.reset();
+    CHECK(!v.controller_connected());
     PadState cross;
     cross.buttons = kPadCross;
     v.set_source(kPadSourceTouch, cross);

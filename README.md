@@ -134,6 +134,11 @@ For Android, set `ANDROID_NDK_HOME`, `ANDROID_HOME` and `JAVA_HOME` for
 your NDK, SDK and Android Studio JBR, then run `tools/build.py --target android`
 from the prepared game repository (`--stub` needs no translation).
 The APK is `build/android/app/build/outputs/apk/debug/app-debug.apk`.
+Use `--no-install` for packaging alone. Install the APK, then use **Import
+game ZIP** to select a private archive containing the supported executable,
+data and prepared guest modules. Games can provide `mods/android.cmake`
+for native hooks and `android/profile-defaults/` to seed missing settings.
+Keep the same signing key for in-place upgrades.
 `--push-game` still stages and pushes the original game data separately;
 without a ready device the default build skips install and launch.
 

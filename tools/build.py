@@ -235,6 +235,13 @@ def android_apk(build_root, cfg, *, gen_dir, game_dir):
         notice.unlink(missing_ok=True)
     android_stage_layout_assets(out, game_dir)
     android_stage_core_assets(out, game_dir)
+    # Only package explicit, source-controlled defaults, never a live profile.
+    defaults = Path(game_dir) / "android/profile-defaults"
+    assets = out / "app/src/main/assets/profile-defaults"
+    if assets.exists():
+        shutil.rmtree(assets)
+    if defaults.is_dir():
+        shutil.copytree(defaults, assets, ignore=shutil.ignore_patterns(".DS_Store"))
     wrapper = "gradlew.bat" if platform.system() == "Windows" else "./gradlew"
     subprocess.run([wrapper, "assembleDebug"], cwd=out, check=True)
     apk = out / "app/build/outputs/apk/debug/app-debug.apk"
@@ -258,8 +265,10 @@ def android_push_game(command, cfg, build_root):
     staged = Path(build_root) / "android/game"
     if staged.exists():
         shutil.rmtree(staged)
-    count = stage_game_files.stage(source, staged, executable, cfg["bundle"]["exclude"],
-                                   stage_game_files.kept(cfg))
+    stage_game_files.stage(source, staged, executable, cfg["bundle"]["exclude"],
+                           stage_game_files.kept(cfg))
+    stage_game_files.stage_modules(cfg, staged)
+    count = sum(p.is_file() for p in staged.rglob("*"))
     destination = "/sdcard/Android/data/%s/files" % cfg["game"]["bundle_id"]
     print("Staged %d game files in %s; pushing to %s/game" % (count, staged, destination), flush=True)
     subprocess.run(command + ["shell", "mkdir", "-p", destination], check=True)

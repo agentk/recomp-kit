@@ -35,6 +35,24 @@ class StageTests(unittest.TestCase):
             self.assertEqual((dest / ".stamp").read_text().strip(), hashlib.sha256(b"MZ-game").hexdigest())
             self.assertEqual(copied, 2)
 
+    def test_staged_modules_replace_packed_files_and_verify_external_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "staged/bin"
+            directory.mkdir(parents=True)
+            source = root / "unpacked.dll"
+            source.write_bytes(b"unpacked")
+            target = directory / "game.dll"
+            target.write_bytes(b"packed")
+            cfg = {"game": {"exe_dir": "bin"}, "aux_modules": [
+                {"name": "game.dll", "path": source, "sha256": hashlib.sha256(b"unpacked").hexdigest()}]}
+            stage.stage_modules(cfg, root / "staged")
+            self.assertEqual(target.read_bytes(), b"unpacked")
+            source.write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                stage.stage_modules(cfg, root / "staged")
+            self.assertEqual(target.read_bytes(), b"unpacked")
+
     def test_kept_names_survive_the_exclusions(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "gog"

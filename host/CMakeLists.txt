@@ -269,6 +269,8 @@ if(TARGET recomp_gen)
     # Core adaptations must be available before guest startup on mobile too.
     # Their manifests are staged into APK assets by tools/build.py.
     pop_builtin_mods(recomp_app)
+    # Opt in to native game sources without loading desktop plugin targets.
+    include("${RECOMP_GAME_DIR}/mods/android.cmake" OPTIONAL)
   elseif(IOS)
     # No plugin loading on a stock device: the core mods are compiled in.
     pop_builtin_mods(recomp_app RESOURCES $<TARGET_BUNDLE_CONTENT_DIR:recomp_app>)

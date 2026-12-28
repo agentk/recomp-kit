@@ -405,6 +405,10 @@ void publish() {
 
 void host_init(const HostHooks &hooks) {
     g_hooks = hooks;
+    // Native games can enumerate devices before the first touch. Keep the
+    // built-in pad connected even when a physical controller hides its overlay.
+    vpad().set_touch_pad_connected(platform_ui_touch_device() &&
+                                   std::string(RECOMP_CONTROLS_DEFAULT_LAYOUT) == "pad");
     // The player's copies, then the game's shipped layouts (its resources'
     // controls/), then the kit's built-ins.
     g_store.set_dirs(std::string(mods_overlay_profile_dir()) + "/controls",

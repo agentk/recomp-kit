@@ -1,9 +1,18 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
 
 android {
     namespace = "@bundle_id@"
+    // Use the cross-build NDK for symbol stripping even outside the SDK tree.
+    System.getenv("ANDROID_NDK_HOME")?.let { path ->
+        ndkPath = path
+        val metadata = Properties()
+        file("$path/source.properties").inputStream().use { metadata.load(it) }
+        ndkVersion = metadata.getProperty("Pkg.Revision")
+    }
     compileSdk = 36
     buildToolsVersion = "37.0.0"
 

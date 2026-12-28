@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Android Vulkan now enables the Android surface extension. The launcher
+  recreates its swapchain after returning from the document picker.
+  Native pad enumeration includes the built-in touch pad on mobile.
+  Gradle uses the cross-build NDK to strip symbols from APK libraries.
+  Files in a game's `android/profile-defaults/` seed missing Android
+  profile files without replacing existing settings.
+
+- Android games can provide `mods/android.cmake` to link game-specific
+  native sources into `recomp_app` without building desktop plugins.
+  Android `--push-game` stages verified auxiliary DLLs beside the executable,
+  including modules prepared outside the install directory.
+
 - Native SDL GPU D3D9 now defaults to 60 FPS and gives other guest threads
   time to run after each sealed frame. Set `RECOMP_HOST_MAX_FPS` to another
   rate or 0 for unlimited rendering. Windowed Metal skips the full-frame

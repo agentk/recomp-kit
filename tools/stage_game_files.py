@@ -60,6 +60,18 @@ def stage(source, dest, executable, exclude, keep=()):
     return copied
 
 
+def stage_modules(cfg, dest):
+    """Put verified guest DLLs beside the staged executable, including unpacked replacements."""
+    directory = Path(dest) / cfg["game"]["exe_dir"]
+    for module in cfg.get("aux_modules", []):
+        name, source = module["name"], module["path"]
+        if not name or Path(name).name != name or name in (".", ".."):
+            raise ValueError(f"Expected a module filename: {name}")
+        if hashlib.sha256(source.read_bytes()).hexdigest() != module["sha256"]:
+            raise ValueError(f"Guest module hash mismatch: {source}")
+        shutil.copy2(source, directory / name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game-dir", type=Path, required=True)

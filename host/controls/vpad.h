@@ -100,6 +100,7 @@ class Vpad {
 
     bool controller_connected() const;
     void set_controller_connected(bool on);
+    void set_touch_pad_connected(bool on);
 
     // Back to the constructed state: no sources, no edges, no rumble. This
     // also resets the edge sequence counter to 0, so any reader tracking an
@@ -122,6 +123,7 @@ class Vpad {
     uint16_t rumble_low_ = 0, rumble_high_ = 0;
     uint64_t rumble_serial_ = 0;
     bool controller_connected_ = false;
+    bool touch_pad_connected_ = false;
 };
 
 // The process-wide pad: the touch router and the SDL gamepad source
