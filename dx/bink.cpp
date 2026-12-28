@@ -49,7 +49,7 @@ struct Plane {
 struct Record {
     uint32_t width = 0, height = 0, count = 0, current = 1, last = 0, flags = 0, file_bytes = 0,
              fps_num = 30, fps_den = 1, registered = 0, sets = 0, decoded = 0, skipped = 0, t0 = 0;
-    bool sdk = sdk_record(), paused = false;
+    bool sdk = sdk_record(), paused = false, wrap_pending = false;
     std::array<Plane, 8> planes{};
 };
 #ifndef RECOMP_HAVE_FFMPEG
@@ -573,6 +573,38 @@ void service_audio(uint32_t rec, BinkPlayer &p) {
     }
 }
 
+// Seek and loop both need fresh demux and codec state, including audio.
+bool rewind_decoder(BinkPlayer *p) {
+    const int rc = av_seek_frame(p->input, p->video_index,
+                                 p->input->streams[p->video_index]->start_time == AV_NOPTS_VALUE
+                                     ? 0
+                                     : p->input->streams[p->video_index]->start_time,
+                                 AVSEEK_FLAG_BACKWARD);
+    if (rc < 0) {
+        return decoder_error("rewind video", rc);
+    }
+    for (auto *packet : p->video_packets)
+        av_packet_free(&packet);
+    p->video_packets.clear();
+    avcodec_flush_buffers(p->video);
+    if (p->audio)
+        avcodec_flush_buffers(p->audio);
+    p->pending.clear();
+    p->pending_pos = 0;
+    if (p->channel >= 0) {
+        host_audio_stop(p->channel);
+        dx_free_audio_channel(p->channel);
+        p->channel = -1;
+    }
+    p->audio_started = false;
+    p->audio_unavailable = false;
+    p->eof = p->flushed = p->failed = p->have_frame = false;
+    p->current = 1;
+    p->last = 0;
+    p->wrap_pending = false;
+    return true;
+}
+
 // Decode exactly one visible frame. Audio prefetch may already have retained
 // its compressed packet, but never changes the guest frame counter.
 void BinkDoFrame(X86 *c) {
@@ -581,7 +613,7 @@ void BinkDoFrame(X86 *c) {
     BinkPlayer *p = player_for(rec);
     if (!p || p->failed)
         return;
-    if (p->have_frame && p->last == p->current)
+    if (!p->wrap_pending && p->have_frame && p->last == p->current)
         return;
     // Some guests only react to keys/clicks inside the video loop. Finish
     // its record so the outer message loop can handle the pending close.
@@ -589,6 +621,15 @@ void BinkDoFrame(X86 *c) {
         p->current = p->count;
         write_frame_count(rec, *p);
         return;
+    }
+    if (p->wrap_pending) {
+        if (!rewind_decoder(p)) {
+            p->failed = true;
+            p->current = p->count;
+            write_frame_count(rec, *p);
+            return;
+        }
+        p->t0 = p->paused ? p->paused_at : host_millis();
     }
     p->have_frame = false;
     for (;;) {
@@ -646,17 +687,24 @@ void BinkDoFrame(X86 *c) {
 void BinkNextFrame(X86 *c) {
     uint32_t rec = arg(c, 0);
     if (BinkPlayer *p = player_for(rec)) {
-        if (p->current <= p->count && p->last != p->current && !p->failed) {
+        if (p->current <= p->count && (p->wrap_pending || p->last != p->current) && !p->failed) {
             const bool seeking = p->seeking;
             p->seeking = true;
             BinkDoFrame(c);
             p->seeking = seeking;
             ++p->skipped;
         }
-        if (host_close_requested())
+        if (host_close_requested() || p->failed) {
             p->current = p->count;
-        else if (p->current < UINT32_MAX)
+            p->wrap_pending = false;
+        } else if (p->current == p->count) {
+            // Only a guest advancing the last frame asks to loop. Keep
+            // that frame available for CopyToBuffer through its deadline.
+            p->current = 1;
+            p->wrap_pending = true;
+        } else {
             ++p->current;
+        }
         write_frame_count(rec, *p);
         service_audio(rec, *p);
     }
@@ -728,8 +776,8 @@ void BinkWait(X86 *c) {
     uint32_t wait = 0;
     if (p && !p->failed && !host_close_requested()) {
         // The ABI's millisecond expression truncates, rather than rounding.
-        int64_t due =
-            av_rescale_rnd((int64_t)(p->current - 1) * 1000, p->fps.den, p->fps.num, AV_ROUND_DOWN);
+        int64_t due = av_rescale_rnd((int64_t)(p->wrap_pending ? p->count : p->current - 1) * 1000,
+                                     p->fps.den, p->fps.num, AV_ROUND_DOWN);
         wait = p->paused || (uint32_t)(host_millis() - p->t0) < (uint64_t)due;
     }
     set_eax(c, wait);
@@ -788,33 +836,8 @@ void BinkGoto(X86 *c) {
         video_error("seek target is outside the video");
         return;
     }
-    const int rc = av_seek_frame(p->input, p->video_index,
-                                 p->input->streams[p->video_index]->start_time == AV_NOPTS_VALUE
-                                     ? 0
-                                     : p->input->streams[p->video_index]->start_time,
-                                 AVSEEK_FLAG_BACKWARD);
-    if (rc < 0) {
-        decoder_error("rewind video", rc);
+    if (!rewind_decoder(p))
         return;
-    }
-    for (auto *packet : p->video_packets)
-        av_packet_free(&packet);
-    p->video_packets.clear();
-    avcodec_flush_buffers(p->video);
-    if (p->audio)
-        avcodec_flush_buffers(p->audio);
-    p->pending.clear();
-    p->pending_pos = 0;
-    if (p->channel >= 0) {
-        host_audio_stop(p->channel);
-        dx_free_audio_channel(p->channel);
-        p->channel = -1;
-    }
-    p->audio_started = false;
-    p->audio_unavailable = false;
-    p->eof = p->flushed = p->failed = p->have_frame = false;
-    p->current = 1;
-    p->last = 0;
     p->seeking = true;
     while (p->current < target && !p->failed) {
         BinkDoFrame(c);
@@ -1035,7 +1058,7 @@ void BinkGetRealtime(X86 *c) {
 }
 void BinkShouldSkip(X86 *c) {
     const auto *p = record_for(arg(c, 0));
-    if (!p || !p->count || p->paused) {
+    if (!p || !p->count || p->paused || p->wrap_pending) {
         set_eax(c, 0);
         return;
     }

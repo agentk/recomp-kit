@@ -5,6 +5,15 @@ blit records, release copied source revisions and reuse coverage arenas over
 100 frames. A pending Direct3D draw keeps its recorder and owned snapshot.
 `host_tests` also checks that the window presenter invokes this boundary.
 
+To stress Direct3D 9 screenshot capture, run the smoke host with the
+default deferred import worker and normal logging. In a continuously
+drawing scene, repeat `dump stress` followed by `wait 65` 235 times.
+Reusing the name keeps one image on disk. Check that the report lists
+all 235 captures and that the final image is readable. Run multiple
+instances with separate profiles and dump directories to vary scheduling.
+A script can run between imports, so even the query for image dimensions
+must wait for outstanding draws before handing off the render batch.
+
 `test_web_streaming.py` checks private asset staging, pinned hashes, bundle
 exclusions, prepared auxiliary modules and source preservation, then exercises
 the actual local HTTP server's HEAD, ranges, empty files and error responses.
@@ -49,6 +58,10 @@ larger package, and checks its length against the last granule. Bink tests in `d
 legacy/SDK records, registered Y/cR/cB planes, seek back to frame one and
 full summary/realtime guards with `RECOMP_TEST_BINK_CONTAINER=host-path,offset`.
 Use a colored fixture to establish sensitivity to swapped chroma planes.
+With FFmpeg enabled, set `RECOMP_TEST_BINK_LOOP=1` together with
+`RECOMP_TEST_BINK_CONTAINER` to run just the loop regression in `dx_tests`.
+It checks the final frame remains available after advancing, the first
+frame decodes identically on replay and a close request stops advancement.
 `RECOMP_TEST_BINK_MEMORY=host-path` additionally checks a real Bink movie
 through the guest-memory window; that optional media file stays outside Git.
 The binary's `RECOMP_TEST_AUDIO` mode exits after its decoder check, so run it

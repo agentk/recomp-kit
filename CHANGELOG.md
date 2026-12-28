@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Smoke screenshots wait for deferred draws before reading a Direct3D 9
+  frame. This prevents a crash when a capture interrupts batch recording.
+
+- Bink playback rewinds when a guest advances past the last frame. The
+  final image stays available until the next decode. Movies that stop
+  on their last frame still finish normally.
+
 - The SDL host checks for controllers before guest startup. When an
   attached native pad serves both DirectInput and XInput, the WMI
   Win32_PNPEntity enumeration identifies their shared device. A smoke

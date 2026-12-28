@@ -7448,6 +7448,47 @@ static void with_bink_container(void (*check_record)(uint32_t rec, uint32_t hand
     win32_init(previous_dir);
 }
 
+// A looping guest advances after the last frame. It can still copy that
+// frame before DoFrame decodes frame one of the next pass.
+static void test_bink_loop() {
+    with_bink_container([](uint32_t rec, uint32_t) {
+        uint32_t width = rd32(rec), height = rd32(rec + 4), count = rd32(rec + 8);
+        uint32_t bytes = width * height * 4, pixels = heap_alloc(bytes, true);
+        CHECK(pixels && count);
+        if (!pixels || !count)
+            return;
+        auto decode = tramp("binkw32.dll", "_BinkDoFrame@4");
+        auto next = tramp("binkw32.dll", "_BinkNextFrame@4");
+        auto copy = [&]() {
+            gm_zero(pixels, bytes);
+            call_shim(tramp("binkw32.dll", "_BinkCopyToBuffer@28"),
+                      {rec, pixels, width * 4, height, 0, 0, VIDEO_XRGB8888});
+            return std::vector<uint8_t>(gm_ptr(pixels), gm_ptr(pixels) + bytes);
+        };
+        call_shim(decode, {rec});
+        auto first = copy();
+        for (uint32_t i = 1; i < count; i++) {
+            call_shim(next, {rec});
+            call_shim(decode, {rec});
+        }
+        CHECK_EQ(rd32(rec + 12), count);
+        auto last = copy();
+        call_shim(next, {rec});
+        CHECK_EQ(rd32(rec + 12), 1u);
+        CHECK(copy() == last);
+        CHECK_EQ(call_shim(tramp("binkw32.dll", "_BinkShouldSkip@4"), {rec}), 0u);
+        call_shim(decode, {rec});
+        CHECK(copy() == first);
+        uint32_t err = call_shim(tramp("binkw32.dll", "_BinkGetError@0"), {});
+        CHECK(err && gm_str(err).empty());
+        g_test_close_requested = true;
+        call_shim(next, {rec});
+        CHECK_EQ(rd32(rec + 12), count);
+        g_test_close_requested = false;
+        heap_free(pixels);
+    });
+}
+
 static void test_bink_open_from_handle() {
     with_bink_container([](uint32_t rec, uint32_t) {
         uint32_t width = rd32(rec), height = rd32(rec + 4);
@@ -12958,6 +12999,16 @@ int main() {
         return 1;
     }
 
+#ifdef RECOMP_HAVE_FFMPEG
+    if (getenv("RECOMP_TEST_BINK_LOOP")) {
+        const char *container = recomp_env("TEST_BINK_CONTAINER");
+        if (!container || !*container)
+            return 2;
+        test_bink_loop();
+        printf("Bink loop: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
+#endif
     if (const char *path = getenv("RECOMP_TEST_AVI")) {
         test_avi_asset(path);
         return g_failures ? 1 : 0;

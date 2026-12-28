@@ -46,6 +46,7 @@
 #include "../dx/host_d9.h"
 #include "../runtime/display_seam.h"
 #include "../runtime/guest.h"
+#include "../runtime/imports_cs.h"
 #include "../runtime/loader.h"
 #include "../runtime/win32.h"
 #include "../runtime/gdi32_internal.h"
@@ -191,6 +192,10 @@ void pointer_space(uint32_t *w, uint32_t *h) {
 }
 
 void write_dump(const char *name) {
+    // A script can capture between guest imports. The deferred draw worker
+    // owns the D3D9 batch until drained, and even the size-only readback
+    // hands that batch to the render thread. Match a guest readback's fence.
+    imports_cs_drain();
     uint32_t space_w, space_h;
     pointer_space(&space_w, &space_h);
     char path[1024];
