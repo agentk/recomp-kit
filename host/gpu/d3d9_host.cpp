@@ -255,7 +255,11 @@ class RenderThread {
         hand_over();
         const uint64_t t0 = os_monotonic_ns();
         std::unique_lock<std::mutex> lock(m_);
-        idle_cv_.wait(lock, [this] { return queue_.empty() && !busy_; });
+        if (!queue_.empty() || busy_) {
+            ++native_idle_waiters_;
+            idle_cv_.wait(lock, [this] { return queue_.empty() && !busy_; });
+            --native_idle_waiters_;
+        }
         ++stats_.syncs;
         stats_.sync_ns += os_monotonic_ns() - t0;
         return f(); // the worker waits on m_ for new work, so it cannot run now
@@ -439,15 +443,20 @@ class RenderThread {
         if (filling_->commands.empty())
             return;
         std::unique_ptr<Batch> next;
+        bool wake_worker;
         {
             std::lock_guard<std::mutex> lock(m_);
+            // A worker encoding a batch will check the queue before sleeping.
+            // An idle worker waits under this same mutex and needs one wake.
+            wake_worker = !pumped_ && !busy_ && queue_.empty();
             queue_.push_back(std::move(filling_));
             if (!spare_.empty()) {
                 next = std::move(spare_.back());
                 spare_.pop_back();
             }
         }
-        work_cv_.notify_one();
+        if (wake_worker)
+            work_cv_.notify_one();
         filling_ = next ? std::move(next) : std::make_unique<Batch>();
 #ifdef __EMSCRIPTEN__
         if (pumped_ && !pump_asked_.exchange(true))
@@ -486,7 +495,7 @@ class RenderThread {
             busy_ = false;
             if (spare_.size() < 8)
                 spare_.push_back(std::move(b));
-            if (queue_.empty())
+            if (queue_.empty() && native_idle_waiters_)
                 idle_cv_.notify_all();
         }
     }
@@ -662,6 +671,7 @@ class RenderThread {
     std::vector<std::unique_ptr<Batch>> spare_;
     std::unique_ptr<Batch> filling_ = std::make_unique<Batch>();
     bool busy_ = false;
+    unsigned native_idle_waiters_ = 0; // under m_
     uint64_t presents_sent_ = 0, presents_done_ = 0; // pipelined presents, under m_
     uint32_t frames_ahead_ = 2;
     // The game's side (count_present): waits for the renderer and constant copies.

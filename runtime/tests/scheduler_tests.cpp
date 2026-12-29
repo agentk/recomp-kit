@@ -1,5 +1,6 @@
 // Cooperative preemption and timer deadlines without an original image.
 #include "../imports.h"
+#include "../imports_cs.h"
 #include "../loader.h"
 #include "../memory.h"
 #include "../win32.h"
@@ -49,6 +50,45 @@ static void *host_poll(void *) {
 static uint32_t invoke(X86 *c, const char *name, std::initializer_list<uint32_t> args = {}) {
     return guest_call(c, imports_resolve("kernel32.dll", name), args.begin(), int(args.size()));
 }
+static std::atomic<uint32_t> stream_received{0};
+static void receive_stream_command(X86 *c) {
+    // A lost or out-of-order command prevents the expected count from advancing.
+    const uint32_t expected = stream_received.load(std::memory_order_relaxed);
+    if (rd32(c->r[R_ESP] + 4) == expected)
+        stream_received.store(expected + 1, std::memory_order_release);
+}
+
+static void test_stream_wakes() {
+    const ImportDeferSpec spec{"test_stream_wakes"};
+    imports_cs_register(&spec, 1);
+    const int id = imports_cs_spec_of(spec.name);
+    X86 frame{};
+    frame.r[R_ESP] = heap_alloc(16, true);
+    constexpr uint32_t burst_size = 32;
+    for (uint32_t burst = 0; burst < 16; ++burst) {
+        // Give the worker time to park between batches. Wait for completion
+        // without calling drain, which could otherwise mask a lost wake.
+        os_sleep_us(1000);
+        const uint32_t end = (burst + 1) * burst_size;
+        for (uint32_t i = burst * burst_size; i < end; ++i) {
+            wr32(frame.r[R_ESP] + 4, i);
+            CHECK(imports_cs_defer(&frame, id, receive_stream_command, 1));
+        }
+        const uint64_t deadline = os_monotonic_ns() + 250000000ull;
+        while (stream_received.load(std::memory_order_acquire) != end &&
+               os_monotonic_ns() < deadline)
+            os_sleep_us(100);
+        CHECK(stream_received.load(std::memory_order_acquire) == end);
+    }
+    // Also race a drain against a worker finishing its last command.
+    for (uint32_t sequence = 16 * burst_size; sequence < 16 * burst_size + 256; ++sequence) {
+        wr32(frame.r[R_ESP] + 4, sequence);
+        CHECK(imports_cs_defer(&frame, id, receive_stream_command, 1));
+        imports_cs_drain();
+        CHECK(stream_received.load(std::memory_order_acquire) == sequence + 1);
+    }
+}
+
 int main() {
     mem_init();
     imports_init();
@@ -125,6 +165,7 @@ int main() {
     }
     CHECK(invoke(c, "WaitForMultipleObjects", {16, many, 1, 4000}) == 0);
     CHECK(passes == 16 * 32 && overlap.load() == 0 && active.load() == 0);
+    test_stream_wakes();
     sched_set_guest_thread(false);
     std::printf("scheduler: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

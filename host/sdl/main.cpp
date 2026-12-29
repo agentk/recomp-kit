@@ -1422,8 +1422,9 @@ int service(double seconds) {
             return host_idle_wait_result(before, host_input_notify_count());
         }
         seconds -= double(left_ns) / 1e9;
+        now_ns = SDL_GetTicksNS(); // refresh only after sleeping
     }
-    last_pump_ns = SDL_GetTicksNS();
+    last_pump_ns = now_ns;
     bool first = true;
     for (;;) {
         bool got;

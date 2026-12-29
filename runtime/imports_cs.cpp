@@ -63,6 +63,16 @@ std::atomic<bool> g_draining{false};
 void (*g_drain_hook)() = nullptr;
 thread_local bool t_worker = false;
 
+// Called with g_m held. A pending wake covers everything queued before
+// the worker checks the ring again. The worker rearms the flag under the
+// same mutex when it prepares to wait.
+void wake_worker_locked() {
+    if (g_sleeping.load(std::memory_order_relaxed)) {
+        g_sleeping.store(false, std::memory_order_relaxed);
+        g_cv.notify_one();
+    }
+}
+
 bool enabled_by_env() {
     static const bool on = [] {
         const char *e = recomp_env("CS"); // on unless RECOMP_CS=0
@@ -106,7 +116,16 @@ void worker_main() {
             if (head == tail) {
                 std::unique_lock<std::mutex> lock(g_m);
                 g_sleeping.store(true, std::memory_order_seq_cst);
-                g_cv.wait(lock, [&] { return g_tail.load(std::memory_order_acquire) != head; });
+                g_cv.wait(lock, [&] {
+                    // Order the empty check against publication and the producer's
+                    // sleep check. An empty worker can also acknowledge a drain
+                    // that started after its previous idle check.
+                    if (g_tail.load(std::memory_order_seq_cst) != head)
+                        return true;
+                    if (g_draining.load(std::memory_order_relaxed))
+                        g_idle_cv.notify_one();
+                    return false;
+                });
                 g_sleeping.store(false, std::memory_order_relaxed);
                 continue;
             }
@@ -236,7 +255,7 @@ bool imports_cs_defer(X86 *c, int spec, void (*fn)(X86 *), uint8_t argc) {
     g_tail.store(tail + size, std::memory_order_seq_cst);
     if (g_sleeping.load(std::memory_order_seq_cst)) {
         std::lock_guard<std::mutex> lock(g_m);
-        g_cv.notify_one();
+        wake_worker_locked();
     }
     return true;
 }
@@ -253,6 +272,8 @@ bool imports_cs_drain() {
         if (g_head.load(std::memory_order_acquire) != tail) {
             g_draining.store(true, std::memory_order_seq_cst);
             std::unique_lock<std::mutex> lock(g_m);
+            // A drain needs an idle acknowledgement even from a worker
+            // which just consumed the last command and went to sleep.
             g_cv.notify_one();
             g_idle_cv.wait(lock, [&] { return g_head.load(std::memory_order_acquire) == tail; });
             g_draining.store(false, std::memory_order_relaxed);

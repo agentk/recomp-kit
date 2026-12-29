@@ -3811,23 +3811,23 @@ static void scheduling_checkpoint(bool force) {
     // envelope as the tick - the run thread, holding the baton - and like the
     // drain in the idle loop, it runs with the lock released. Read under the
     // lock, since threads() belongs to it.
-    if (due && g_scheduler_pump && !t_in_scheduler_pump && threads()[t_self]->is_main) {
+    const bool check_pump =
+        due && g_scheduler_pump && !t_in_scheduler_pump && threads()[t_self]->is_main;
+    const bool check_slice = due && !t_atomic && threads().size() >= 2;
+    // A forced handoff or a thread waiting for the baton needs no clock for
+    // the slice check. Otherwise share one timestamp with the host pump.
+    if (check_slice)
+        yield = force || g_baton_wanted.load(std::memory_order_relaxed) > 0;
+    if (check_pump || (check_slice && !yield)) {
         const uint64_t now_ns = os_monotonic_ns();
-        if (now_ns - g_last_scheduler_pump_ns >= 1000000ull) {
+        if (check_pump && now_ns - g_last_scheduler_pump_ns >= 1000000ull) {
             g_last_scheduler_pump_ns = now_ns;
             pump = true;
         }
-    }
-    if (threads().size() >= 2 && !t_atomic && due) {
-        GuestThread *me = threads()[t_self];
-        const double now = sched_now();
-        // A thread back from free run is waiting for the baton: hand it over now, slice or
-        // not (sched_free_run_leave). It asks once per free-run call and gives the baton back
-        // at its own slice's end, so this cannot starve the holder.
-        // guest_yield restarts the slice once the baton is back.
-        if (force || now - me->slice_started >= SCHED_SLICE_SECONDS ||
-            g_baton_wanted.load(std::memory_order_relaxed) > 0)
-            yield = true;
+        if (check_slice && !yield) {
+            const double now = (double)now_ns * 1e-9;
+            yield = now - threads()[t_self]->slice_started >= SCHED_SLICE_SECONDS;
+        }
     }
     g_sched_m.unlock();
     // The pump goes first: after guest_yield this thread may no longer hold
