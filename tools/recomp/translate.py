@@ -31,6 +31,7 @@ from bisect import bisect_right
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import game_config  # noqa: E402
+import register_runs  # noqa: E402
 
 FUNCS_PER_CHUNK = 200
 
@@ -4084,6 +4085,42 @@ class Translator(object):
                            % (e, fn.addr, hexlit(e)))
         return out
 
+    def emit_register_run(self, fn, start, dead, labels, live_out):
+        """Keep guest registers and live flags in C locals until the next boundary."""
+        bodies = []
+        for i in range(start, min(start + 24, len(fn.insns))):
+            ins = fn.insns[i]
+            if (i in dead or (i != start and ins.addr in labels) or not fn.contiguous[i]
+                    or ins.mnem not in register_runs.OPS or ins.addr in VISUAL_ANIMATION_READS
+                    or i in fn.seh_sites or i in fn.msvc_sites
+                    or i in fn.seh_restores or i in fn.msvc_restores):
+                break
+            try:
+                body = self._emit(fn, i, ins, ins.mnem, fn.fallthrough[i], live_out[i])
+            except TranslateError:
+                break
+            if not register_runs.safe(body):
+                break
+            bodies.append(body)
+        # Duplicate the fallback only when multiple stores share the gate.
+        if len(bodies) < 5 or sum(
+                "wr" in line for body in bodies for line in body) < 3:
+            return None
+        fast, forwarded = register_runs.promote(bodies)
+        if not forwarded and len(bodies) < 9:
+            return None
+        out = self.frame(fn.insns[start], ["if (recomp_can_promote_state()) {"])
+        out.extend("    " + line for line in fast)
+        out.append("} else {")
+        for i, body in enumerate(bodies, start):
+            ins = fn.insns[i]
+            self.stats[ins.mnem] += 1
+            out.extend("    " + line for line in self.frame(ins, body))
+        out.append("}")
+        self.stats["_register_runs"] += 1
+        self.stats["_forwarded_stack_loads"] += forwarded
+        return out, start + len(bodies) - 1
+
     def emit_body(self, fn, dead, labels, live_out, x87, carry):
         """The instructions of a body, labels placed, as indented lines.
 
@@ -4091,10 +4128,12 @@ class Translator(object):
         label shapes under x87_carry, or is None to end every run at a label."""
         out = []
         fall = True     # the last line emitted can run on into the next one
-        paired_until = -1
+        skip_until = -1
+        promote_state = (speedup("local_guest_state") and AUX_MODULE is None
+                         and not RESUMABLE_STACKS and carry is None)
         pair_pushes = speedup("pair_stack_pushes") and AUX_MODULE is None and not RESUMABLE_STACKS
         for i, ins in enumerate(fn.insns):
-            if i in dead or i == paired_until:
+            if i in dead or i <= skip_until:
                 continue
             if ins.addr in labels:
                 if carry is not None:
@@ -4107,6 +4146,14 @@ class Translator(object):
                     for line in (x87.end() if x87 else []):
                         out.append("    " + line)
                     out.append("L_%08x: ;" % ins.addr)
+            if (promote_state and ins.mnem in register_runs.OPS
+                    and not (x87 and x87.active)):
+                run = self.emit_register_run(fn, i, dead, labels, live_out)
+                if run:
+                    lines, skip_until = run
+                    out.extend("    " + line for line in lines)
+                    fall = True
+                    continue
             body = None
             if carry is not None:
                 body = self.emit_carry_branch(fn, i, ins, x87, carry)
@@ -4132,7 +4179,7 @@ class Translator(object):
                     body = self.frame(ins, [f"recomp_push_pair(c, c->r[{first_reg}], "
                                             f"c->r[{second_reg}]);"])
                     body.extend(self.frame(following, []))
-                    paired_until = i + 1
+                    skip_until = i + 1
                     self.stats["_paired_pushes"] += 1
             for line in body:
                 out.append("    " + line)

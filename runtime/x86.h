@@ -196,6 +196,29 @@ RECOMP_HOT_INLINE int recomp_store_active(void) {
     memcpy(&state, &g_store_state, sizeof state);
     return state != 0;
 }
+// A promoted region never calls out. The baton serializes it with other
+// guest code unless a worker is in free run. Watchpoints and recoverable
+// null faults need precise guest state at every access.
+extern uint32_t recomp_free_runners;
+RECOMP_HOT_INLINE int recomp_can_promote_state(void) {
+#if defined(RECOMP_NULL_CHECKS) && RECOMP_NULL_CHECKS
+    return 0;
+#else
+    return !recomp_store_active() &&
+           !__atomic_load_n(&recomp_free_runners, __ATOMIC_RELAXED);
+#endif
+}
+
+RECOMP_HOT_INLINE void recomp_raw_wr8(uint32_t a, uint8_t v) {
+    RECOMP_GUEST_BASE[a] = v;
+}
+RECOMP_HOT_INLINE void recomp_raw_wr16(uint32_t a, uint16_t v) {
+    memcpy(RECOMP_GUEST_BASE + a, &v, 2);
+}
+RECOMP_HOT_INLINE void recomp_raw_wr32(uint32_t a, uint32_t v) {
+    memcpy(RECOMP_GUEST_BASE + a, &v, 4);
+}
+
 static inline void recomp_dirty(uint32_t a, uint32_t n) {
     for (uint32_t i = 0; i < g_dirty_count; ++i) {
         RecompDirty *d = &g_dirty[i];

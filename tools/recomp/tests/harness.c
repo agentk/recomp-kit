@@ -24,6 +24,7 @@ void recomp_watch_hit(uint32_t addr, uint32_t n, uint64_t value) {
 }
 RecompDirty g_dirty[RECOMP_DIRTY_SLOTS];
 RecompStoreState g_store_state;
+uint32_t recomp_free_runners;
 
 static uint32_t last_shim, last_unknown, last_div_error;
 static unsigned harness_checks_run;

@@ -74,6 +74,7 @@ TRANSLATE_SPEEDUPS = {
     # Inline verified main-image call hits and ordinary return checks.
     "inline_dispatch": False,
     "pair_stack_pushes": False,
+    "local_guest_state": False,
     # x87 write-back: a popped register gets only its empty tag; an inexact
     # value leaves st_bits alone (only read under st_exact); the tag word is
     # read and written once per write-back; st_exact is not rewritten where

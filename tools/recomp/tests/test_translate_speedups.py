@@ -165,3 +165,37 @@ def test_pair_adjacent_register_pushes(speed):
     speed(pair_stack_pushes=False)
     body, _ = translate(["PUSH EBX", "PUSH ESI", "RET"])
     assert "recomp_push_pair" not in body
+
+
+def test_scalar_locals_and_stack_forwarding(speed):
+    speed(local_guest_state=True)
+    code = ["MOV dword ptr [ESP + 0x4], EAX", "MOV EBX, dword ptr [ESP + 0x4]",
+            "MOV dword ptr [ESP + 0x8], EBX", "MOV dword ptr [ESP + 0xc], EBX",
+            "CMP EBX, EAX", "RET"]
+    body, _ = translate(code)
+    assert "if (recomp_can_promote_state())" in body
+    assert "local_r3 = stack_value_0;" in body
+    assert "recomp_raw_wr32" in body
+    assert "local_eflags_zf" in body
+    assert "c->eflags_zf = local_eflags_zf;" in body
+    assert "rd32((c->r[4] + 0x4u))" in body
+
+
+def test_scalar_locals_stop_at_aliases_and_entries(speed):
+    speed(local_guest_state=True)
+    code = ["MOV dword ptr [ESP + 0x4], EAX", "MOV dword ptr [EBX], EAX",
+            "MOV EBX, dword ptr [ESP + 0x4]"] + ["ADD EBX, 1"] * 6
+    code += ["MOV dword ptr [ESP + 0x8], EBX", "RET"]
+    body, _ = translate(code)
+    assert "local_r3 = rd32((local_r4 + 0x4u));" in body
+    body, _ = translate(["JZ 0x%x" % (SITE + 8), *code])
+    assert "local_r3 = stack_value_0;" not in body
+
+
+def test_scalar_locals_invalidate_after_sp_write(speed):
+    speed(local_guest_state=True)
+    code = ["MOV dword ptr [ESP + 0x4], EAX", "SUB ESP, 4",
+            "MOV EBX, dword ptr [ESP + 0x4]"] + ["ADD EBX, 1"] * 6
+    code += ["MOV dword ptr [ESP + 0x8], EBX", "MOV dword ptr [ESP + 0xc], EBX", "RET"]
+    body, _ = translate(code)
+    assert "local_r3 = rd32((local_r4 + 0x4u));" in body

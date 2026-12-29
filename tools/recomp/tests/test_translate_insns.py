@@ -721,7 +721,16 @@ def translate_case(case):
     fn = T.Function(case.addr, case.name, len(case.code), insns)
     fn.measure(NoImage())
     tr.prepare(fn)
-    text = "\n".join(tr.translate(fn, case.entries))
+    if case.name.startswith("Promoted scalar"):
+        previous = T.SPEEDUPS["local_guest_state"]
+        T.SPEEDUPS["local_guest_state"] = True
+        try:
+            text = "\n".join(tr.translate(fn, case.entries))
+            assert "recomp_can_promote_state()" in text
+        finally:
+            T.SPEEDUPS["local_guest_state"] = previous
+    else:
+        text = "\n".join(tr.translate(fn, case.entries))
     assert "FN(" not in text, "synthetic cases must not call anything"
     return text
 
@@ -856,6 +865,17 @@ for _bits, _op in ((16,"df0f"),(32,"db0f"),(64,"dd0f")):
                               lambda rng: {"regs":dict(rand_regs(rng),ESI=SCRATCH+0x300,EDI=SCRATCH+0x100),
                                            "mem":[(SCRATCH+0x300,struct.pack("<d",rng.choice([1.5,-1.5,2.5,-2.5]))+bytes(8)+struct.pack("<H",0x0b7f))]}))
 CASES.append(_decoded_case("SAL slash-six alias", "d1f0 c3", lambda rng: {"regs":rand_regs(rng)}))
+
+CASES.append(_decoded_case(
+    "Promoted scalar stack and flags",
+    "89442404 8b5c2404 895c2408 895c240c 39c3 c3",
+    lambda rng: {"regs": rand_regs(rng)},
+))
+CASES.append(_decoded_case(
+    "Promoted scalar stack alias",
+    "89442404 8913 8b4c2404 89542408 894c240c 39c1 83c101 83c101 83c101 c3",
+    lambda rng: {"regs": dict(rand_regs(rng), EBX=ESP_INIT + 4)},
+))
 
 # ------------------------------------------------------------------ build --
 
@@ -1071,11 +1091,17 @@ def test_case(case, built):
         pytest.fail("translator: %s" % errors[case.name])
     emu = Emu()
     rng = random.Random(0x4D616A ^ case.addr)
-    for _ in range(40):
-        try:
-            run_once(case, native, emu, rng)
-        except UcError as e:
-            pytest.fail("unicorn: %s" % e)
+    free_runners = C.c_uint32.in_dll(native.lib, "recomp_free_runners")
+    try:
+        for attempt in range(40):
+            if case.name.startswith("Promoted scalar"):
+                free_runners.value = attempt % 2
+            try:
+                run_once(case, native, emu, rng)
+            except UcError as e:
+                pytest.fail("unicorn: %s" % e)
+    finally:
+        free_runners.value = 0
 
 
 def test_mmx_goes_to_the_mm_registers_and_xmm_forms_still_go_to_sse():

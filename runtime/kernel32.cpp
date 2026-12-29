@@ -67,6 +67,10 @@ static const uint32_t FILE_ATTRIBUTE_DIRECTORY_ = 0x010;
 static const uint32_t FILE_ATTRIBUTE_ARCHIVE_ = 0x020;
 static const uint32_t FILE_ATTRIBUTE_NORMAL_ = 0x080;
 
+// Updated under the scheduler mutex. The critical-section spin and
+// promoted scalar regions read this count atomically without taking it.
+uint32_t recomp_free_runners = 0;
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -2377,9 +2381,6 @@ void sched_notify_object_locked() {
 // Threads back from free run (sched_free_run_leave) waiting for the baton. The holder reads it
 // at its checkpoints without the lock, so it is atomic; it is changed under g_sched_m.
 std::atomic<int> g_baton_wanted{0};
-// Threads running free now (GuestThread::free_run), changed under g_sched_m and read without
-// it by the critical-section spin, which is worth doing only while one runs.
-std::atomic<int> g_free_runners{0};
 // Read by the host from the very thread that sets it, so a plain bool is the
 // whole of it: no other thread looks.
 bool g_in_idle_slice = false;
@@ -2940,7 +2941,7 @@ bool critsec_spin_take(uint32_t cs, uint32_t tid) {
         const char *e = recomp_env("CRITSEC_SPIN");
         return e && !strcmp(e, "0");
     }();
-    if (off || !critsec::atomic_ok(cs) || g_free_runners.load(std::memory_order_relaxed) == 0)
+    if (off || !critsec::atomic_ok(cs) || __atomic_load_n(&recomp_free_runners, __ATOMIC_RELAXED) == 0)
         return false;
     const uint64_t until = os_monotonic_ns() + CRITSEC_SPIN_NS;
     for (;;) {
@@ -3231,7 +3232,7 @@ void sched_run_others_locked(size_t me, const char *why) {
         // A thread running free may be what this one waits for, and it needs the baton for
         // its next import. Let the baton go while sleeping, so it takes it at once rather
         // than at this thread's deadline; this thread takes it back at the top of the loop.
-        const bool free_runners = g_free_runners.load(std::memory_order_relaxed) > 0;
+        const bool free_runners = __atomic_load_n(&recomp_free_runners, __ATOMIC_RELAXED) > 0;
         if (free_runners) {
             g_baton = NO_THREAD;
             threads()[me]->idle_released = true;
@@ -3662,7 +3663,7 @@ bool sched_free_run_enter(uint32_t esp) {
     GuestThread *me = threads()[t_self];
     sched_expire_locked();
     me->free_run = true;
-    g_free_runners.fetch_add(1, std::memory_order_relaxed);
+    __atomic_add_fetch(&recomp_free_runners, 1, __ATOMIC_RELAXED);
     // To whoever can run, or to nobody: then the first thread able to run takes it.
     const size_t next = sched_next_runnable_locked(t_self);
     g_baton = next;
@@ -3686,7 +3687,7 @@ uint32_t sched_free_run_leave() {
     g_sched_m.lock();
     GuestThread *me = threads()[t_self];
     me->free_run = false;
-    g_free_runners.fetch_sub(1, std::memory_order_relaxed);
+    __atomic_sub_fetch(&recomp_free_runners, 1, __ATOMIC_RELAXED);
     // Runnable again. The holder hands the baton over at its next checkpoint without
     // finishing its slice (g_baton_wanted, scheduling_checkpoint), and a holder parked with
     // nothing to run is woken to hand it over now.
