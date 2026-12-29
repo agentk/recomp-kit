@@ -17,8 +17,8 @@
 uint8_t *g_mem;
 // Linked alone, so the test owns what the runtime would supply.
 RecompDirty g_dirty[RECOMP_DIRTY_SLOTS];
-uint32_t g_dirty_count;
-uint32_t g_watch_base, g_watch_len; // the memory watch, never armed here
+RecompStoreState g_store_state;
+uint32_t g_watch_base; // the memory watch, never armed here
 extern "C" void recomp_watch_hit(uint32_t, uint32_t, uint64_t) {}
 extern "C" void recomp_null_access(uint32_t addr, int write) {
     fprintf(stderr, "null %s of %08x\n", write ? "write" : "read", addr);

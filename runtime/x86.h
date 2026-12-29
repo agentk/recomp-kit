@@ -168,7 +168,15 @@ RECOMP_HOT_INLINE uint64_t rd64(uint32_t a) {
  * reader.  Unarmed - which is always, unless the switch is set - g_watch_len is
  * zero and a write costs one compare the branch predictor never takes. */
 extern uint32_t g_watch_base;
-extern uint32_t g_watch_len;
+/* Read the two counters with one load on the inactive store path. Keep
+ * their individual meanings for x87 stores and the slow path. */
+typedef struct RecompStoreState {
+    uint32_t watch_len;
+    uint32_t dirty_count;
+} RecompStoreState;
+extern RecompStoreState g_store_state;
+#define g_watch_len (g_store_state.watch_len)
+#define g_dirty_count (g_store_state.dirty_count)
 void recomp_watch_hit(uint32_t addr, uint32_t n, uint64_t value);
 
 /* The spans written inside ranges the runtime is watching for itself: a
@@ -183,7 +191,11 @@ typedef struct RecompDirty {
     uint32_t lo, hi;    /* what was written inside it; lo >= hi is nothing */
 } RecompDirty;
 extern RecompDirty g_dirty[RECOMP_DIRTY_SLOTS];
-extern uint32_t g_dirty_count;
+RECOMP_HOT_INLINE int recomp_store_active(void) {
+    uint64_t state;
+    memcpy(&state, &g_store_state, sizeof state);
+    return state != 0;
+}
 static inline void recomp_dirty(uint32_t a, uint32_t n) {
     for (uint32_t i = 0; i < g_dirty_count; ++i) {
         RecompDirty *d = &g_dirty[i];
@@ -210,7 +222,7 @@ RECOMP_COLD_OUTLINE void recomp_store_hooks(uint32_t a, uint32_t n, uint64_t v, 
         recomp_dirty(a, n);
 }
 static inline void recomp_watch(uint32_t a, uint32_t n, uint64_t v) {
-    if (RECOMP_UNLIKELY((g_watch_len | g_dirty_count) != 0))
+    if (RECOMP_UNLIKELY(recomp_store_active()))
         recomp_store_hooks(a, n, v, 1);
 }
 
@@ -430,6 +442,29 @@ typedef struct X86 X86;
 /* Pure guest loops must periodically offer the cooperative baton to workers.
  * The slow path checks registered guest identity and atomic stretches. */
 void recomp_backedge_poll(void);
+/* Adjacent register pushes have no guest operation between them.
+ * Keep both stores and the original intermediate SP. When observing writes,
+ * retain the individual callbacks, values and order. */
+RECOMP_COLD_OUTLINE void recomp_observed_push_pair(X86 *c, uint32_t first, uint32_t second) {
+    c->r[4] -= 4;
+    wr32(c->r[4], first);
+    c->r[4] -= 4;
+    wr32(c->r[4], second);
+}
+
+RECOMP_HOT_INLINE void recomp_push_pair(X86 *c, uint32_t first, uint32_t second) {
+    if (RECOMP_UNLIKELY(recomp_store_active())) {
+        recomp_observed_push_pair(c, first, second);
+        return;
+    }
+    const uint32_t sp = c->r[4] - 4;
+    c->r[4] = sp;
+    RECOMP_NULL_GUARD(sp, 1);
+    memcpy(RECOMP_GUEST_BASE + sp, &first, 4);
+    c->r[4] = sp - 4;
+    RECOMP_NULL_GUARD(sp - 4, 1);
+    memcpy(RECOMP_GUEST_BASE + (sp - 4), &second, 4);
+}
 #define RECOMP_BACKEDGE(c)                                                                         \
     do {                                                                                           \
         if (RECOMP_UNLIKELY(++(c)->backedge_count >= 4096u)) {                                     \

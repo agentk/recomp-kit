@@ -4091,8 +4091,10 @@ class Translator(object):
         label shapes under x87_carry, or is None to end every run at a label."""
         out = []
         fall = True     # the last line emitted can run on into the next one
+        paired_until = -1
+        pair_pushes = speedup("pair_stack_pushes") and AUX_MODULE is None and not RESUMABLE_STACKS
         for i, ins in enumerate(fn.insns):
-            if i in dead:
+            if i in dead or i == paired_until:
                 continue
             if ins.addr in labels:
                 if carry is not None:
@@ -4113,6 +4115,25 @@ class Translator(object):
                     body = self.emit_x87_run(fn, i, live_out[i], x87)
                 else:
                     body = self.emit(fn, i, live_out[i])
+            if (pair_pushes and not (x87 and x87.active)
+                    and ins.addr not in VISUAL_ANIMATION_READS and ins.mnem == "PUSH" and len(ins.ops) == 1
+                    and ins.ops[0] in REG32 and ins.ops[0] != "ESP"
+                    and fn.contiguous[i] and i + 2 < len(fn.insns)
+                    and i + 1 not in dead):
+                following = fn.insns[i + 1]
+                if (following.addr not in labels and following.addr not in VISUAL_ANIMATION_READS
+                        and fn.contiguous[i + 1]
+                        and following.mnem == "PUSH" and len(following.ops) == 1
+                        and following.ops[0] in REG32 and following.ops[0] != "ESP"
+                        and i not in fn.seh_sites and i + 1 not in fn.seh_sites
+                        and i not in fn.msvc_sites and i + 1 not in fn.msvc_sites):
+                    first_reg = REG32.index(ins.ops[0])
+                    second_reg = REG32.index(following.ops[0])
+                    body = self.frame(ins, [f"recomp_push_pair(c, c->r[{first_reg}], "
+                                            f"c->r[{second_reg}]);"])
+                    body.extend(self.frame(following, []))
+                    paired_until = i + 1
+                    self.stats["_paired_pushes"] += 1
             for line in body:
                 out.append("    " + line)
             fall = ins.mnem not in TERMINATORS and not self.never_returns(ins)

@@ -119,8 +119,27 @@ static void rep_bulk_tests() {
     g_watch_len = 0;
 }
 
+static void push_pair_tests() {
+    X86 c{};
+    const uint32_t top = 0x00200104u;
+    const uint32_t first = 0x12345678u, second = 0x9abcdef0u;
+    for (bool track : {false, true}) {
+        g_dirty[0] = {top - 8, 8, 0xffffffffu, 0};
+        g_dirty_count = track ? 1 : 0;
+        CHECK(recomp_store_active() == track);
+        c.r[R_ESP] = top;
+        recomp_push_pair(&c, first, second);
+        CHECK(c.r[R_ESP] == top - 8);
+        CHECK(rd32(top - 4) == first && rd32(top - 8) == second);
+        CHECK(g_dirty[0].lo == (track ? top - 8 : 0xffffffffu));
+        CHECK(g_dirty[0].hi == (track ? top : 0));
+    }
+    g_dirty_count = 0;
+}
+
 int main() {
     rep_bulk_tests();
+    push_pair_tests();
     // Model an ARM-generated positive NaN independently of the host CPU.
     const float positive_nan = sse_float(0x7fc00000u);
     CHECK(sse_arithmetic_bits(0.0f, -0.0f, positive_nan) == 0xffc00000u);

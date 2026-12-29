@@ -148,3 +148,20 @@ def test_inline_dispatch_keeps_imports_and_nonstandard_stacks_on_existing_paths(
         body, _ = translate(["CALL EAX", "RET"])
         assert "recomp_shim_call(c, t_); else recomp_call(c, t_);" in body
         assert "recomp_return(c);" in body
+
+
+def test_pair_adjacent_register_pushes(speed):
+    speed(pair_stack_pushes=True)
+    body, _ = translate(["PUSH EBX", "PUSH ESI", "RET"])
+    assert "recomp_push_pair(c, c->r[3], c->r[6]);" in body
+
+    # ESP is an input to the second push and changes after the first.
+    body, _ = translate(["PUSH EBX", "PUSH ESP", "RET"])
+    assert "recomp_push_pair" not in body
+
+    body, _ = translate(["JZ 0x%x" % (SITE + 8), "PUSH EBX", "PUSH ESI", "RET"])
+    assert "recomp_push_pair" not in body
+
+    speed(pair_stack_pushes=False)
+    body, _ = translate(["PUSH EBX", "PUSH ESI", "RET"])
+    assert "recomp_push_pair" not in body

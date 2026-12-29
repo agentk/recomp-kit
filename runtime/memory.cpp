@@ -32,9 +32,8 @@ uint32_t recomp_frame_watch = 0;
 uint32_t recomp_slow_calls = 0;
 
 uint32_t g_watch_base = 0;
-uint32_t g_watch_len = 0;
+RecompStoreState g_store_state{};
 RecompDirty g_dirty[RECOMP_DIRTY_SLOTS];
-uint32_t g_dirty_count = 0;
 
 namespace {
 struct WatchArm {
