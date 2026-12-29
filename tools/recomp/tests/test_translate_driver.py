@@ -350,8 +350,10 @@ def test_output_records_the_loaded_image_base(tmp_path, monkeypatch, artifact, p
 
 
 @pytest.mark.parametrize("resumable", [False, True])
-def test_computed_returns_use_sorted_call_continuations(tmp_path, monkeypatch, resumable):
+@pytest.mark.parametrize("inline", [False, True])
+def test_computed_returns_use_sorted_call_continuations(tmp_path, monkeypatch, resumable, inline):
     """Direct and indirect CALL lengths name returns, not new dispatch entries."""
+    monkeypatch.setitem(T.SPEEDUPS, "inline_dispatch", inline)
     import re
     import struct
     entry, callee = 0x00601000, 0x00601080
@@ -389,6 +391,15 @@ def test_computed_returns_use_sorted_call_continuations(tmp_path, monkeypatch, r
     assert callee in T.EXTRA_ENTRY_POINTS
     assert 0x1000d250 not in T.EXTRA_ENTRY_POINTS
     chunks = "\n".join(p.read_text() for p in out.glob("chunk_*.c"))
+    header = (out / "funcs.h").read_text()
+    fast = inline and not resumable
+    assert ("recomp_local_return(c);" in chunks) == fast
+    assert ("recomp_cached_call(c, t_);" in chunks) == fast
+    if fast:
+        assert "c->eip != GUEST_RETURN_SENTINEL" in header
+        assert "recomp_unusual_return(c);" in header
+        assert "recomp_slow_calls" in header and "recomp_hooked[i]" in header
+        assert "recomp_call_return_bits[off >> 3]" in header
     for address in (entry + 7, entry + 12, entry + 18):
         assert ("if (c->eip != %s) return;" % T.hexlit(address) in chunks) == resumable
         assert ("void fn_%08x(X86 *RECOMP_CTX c)" % address in chunks) == resumable

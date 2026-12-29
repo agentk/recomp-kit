@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Opt in to `inline_dispatch` under `[translate.speedups]` to check
+  main-image return addresses and cached indirect calls at the call
+  site. Regenerate translated code after changing the switch.
+
 - Android shows new frames per second in the upper right when the detailed
   overlay is off. Set `RECOMP_FPS_COUNTER=0` in the process environment to
   hide it. The render command queue now checks the worker's read position

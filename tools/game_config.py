@@ -71,6 +71,8 @@ TRANSLATE_SPEEDUPS = {
     # An indirect CALL tests the shim range itself and calls the shim without
     # passing through recomp_call (frame watch still takes the old path).
     "icall_shim_inline": True,
+    # Inline verified main-image call hits and ordinary return checks.
+    "inline_dispatch": False,
     # x87 write-back: a popped register gets only its empty tag; an inexact
     # value leaves st_bits alone (only read under st_exact); the tag word is
     # read and written once per write-back; st_exact is not rewritten where

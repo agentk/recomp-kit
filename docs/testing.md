@@ -295,6 +295,15 @@ and `test_translate_speedups.py` pins the text the other switches change.
 `test_x87_cache.py` makes the x87 comparison on compiled code where clang
 builds a POSIX shared library.
 
+For `inline_dispatch`, run the driver and speedup tests together. The
+driver generates a synthetic image with direct and indirect calls and
+checks both stack modes. The speedup test also covers DLL callers and
+import shims. For an on-device comparison, regenerate with
+`RECOMP_TRANSLATE_SPEEDUPS=inline_dispatch=0` and again with
+`RECOMP_TRANSLATE_SPEEDUPS=inline_dispatch=1`. Use the same save and
+let shader compilation finish before measuring. Compare new frames
+per second and frame intervals, excluding repeated presentations.
+
 The differential harness compares translated routines with original instructions
 under Unicorn. Unicorn is a development tool, not part of the playable app.
 

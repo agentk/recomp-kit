@@ -133,3 +133,18 @@ def test_an_unproven_establishment_keeps_its_restore_plain(speed):
     text, _ = translate(["MOV dword ptr FS:[0x0],ESP", "MOV ECX,dword ptr [EBP + -0xc]",
                          "MOV dword ptr FS:[0x0],ECX", "RET"])
     assert "recomp_seh_frame_leave" not in text
+
+
+def test_inline_dispatch_keeps_imports_and_nonstandard_stacks_on_existing_paths(speed, monkeypatch):
+    speed(inline_dispatch=True, icall_shim_inline=True, devirt=False)
+    monkeypatch.setattr(T, "AUX_MODULE", None)
+    monkeypatch.setattr(T, "RESUMABLE_STACKS", False)
+    body, _ = translate(["CALL EAX", "RET"])
+    assert "recomp_shim_call(c, t_); else recomp_cached_call(c, t_);" in body
+    assert "recomp_local_return(c);" in body
+    for module, resumable in (({"name": "secondary"}, False), (None, True)):
+        monkeypatch.setattr(T, "AUX_MODULE", module)
+        monkeypatch.setattr(T, "RESUMABLE_STACKS", resumable)
+        body, _ = translate(["CALL EAX", "RET"])
+        assert "recomp_shim_call(c, t_); else recomp_call(c, t_);" in body
+        assert "recomp_return(c);" in body
