@@ -1,3 +1,4 @@
+#include "../benchmark.h"
 // main.cpp - the windowed host for the recompiled game, on SDL3.
 //
 // The guest owns the main thread. That is not a shortcut: the game never
@@ -1365,6 +1366,34 @@ void handle_event(const SDL_Event &event) {
 // inside SDL, which is what stops the host spinning while the guest waits.
 // Returns true when something changed the input state.
 int service(double seconds) {
+    // Optional append-only command stream for automated windowed benchmarks.
+    // Read at most one command per pump interval on the SDL thread.
+    static const char *commands = getenv("RECOMP_BENCH_COMMANDS");
+    static uint64_t next_poll = 0;
+    if (commands && SDL_GetTicks() >= next_poll) {
+        next_poll = SDL_GetTicks() + 40;
+        static FILE *stream = fopen(commands, "rb");
+        if (stream) {
+            clearerr(stream);
+            switch (fgetc(stream)) {
+            case '+':
+                push_touch_key(SDL_SCANCODE_RETURN, true);
+                break;
+            case '-':
+                push_touch_key(SDL_SCANCODE_RETURN, false);
+                break;
+            case 'c':
+                host_capture_next.store(true);
+                break;
+            case 'q': {
+                SDL_Event quit{};
+                quit.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&quit);
+                break;
+            }
+            }
+        }
+    }
     uint32_t before = host_input_notify_count();
     size_t queued_before = 0;
     {

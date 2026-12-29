@@ -1,3 +1,4 @@
+#include "../../benchmark.h"
 // d3d9_metal.mm - the Direct3D 9 device's renderer on Metal: a D9Backend
 // (host/gpu/d3d9_backend.h), driven by host/gpu/d3d9_host.cpp. It is
 // Objective-C++, so the hosts compile it into their present sources.
@@ -1390,7 +1391,7 @@ class Renderer final : public D9Backend {
         if (probing())
             probe_dump();
         uint32_t every = host_dump_every();
-        if (every && ((presents_ + 1) % every) == 0)
+        if (host_capture_next.exchange(false) || (every && ((presents_ + 1) % every) == 0))
             dump(t, w, h);
         if (!t.imported)
             t.imported = device_->import_texture(t.texture);
